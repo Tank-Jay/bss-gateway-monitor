@@ -261,38 +261,6 @@ class StationLayout {
 }
 
 // ══════════════════════════════════════════════════════════════
-//  Firmware compatibility
-// ══════════════════════════════════════════════════════════════
-
-/// The build this app was written against. Older gateways still connect -
-/// every optional characteristic is already guarded - but panels come up
-/// empty and the operator deserves to be told why rather than left guessing,
-/// the way Station Health did.
-const String kMinFirmware = '1.4.2';
-
-/// Negative when [a] is older than [b]. Tolerates "1.4" and "v1.4.2".
-int compareFirmware(String a, String b) {
-  List<int> parse(String v) {
-    var s = v.trim();
-    if (s.startsWith('v') || s.startsWith('V')) s = s.substring(1);
-    final parts = s
-        .split(RegExp(r'[.\-+]'))
-        .map((p) => int.tryParse(p.replaceAll(RegExp(r'[^0-9]'), '')) ?? 0)
-        .toList();
-    while (parts.length < 3) {
-      parts.add(0);
-    }
-    return parts;
-  }
-
-  final pa = parse(a), pb = parse(b);
-  for (var i = 0; i < 3; i++) {
-    if (pa[i] != pb[i]) return pa[i].compareTo(pb[i]);
-  }
-  return 0;
-}
-
-// ══════════════════════════════════════════════════════════════
 //  Known devices — remember BSS gateways by MAC with custom labels
 // ══════════════════════════════════════════════════════════════
 class KnownDevice {
@@ -842,22 +810,6 @@ class BleService extends ChangeNotifier {
   /// False for a bay that is not installed, so the UI can show it as absent
   /// instead of as a permanently failing pod.
   bool isFitted(int pod) => pod >= 1 && pod <= fittedPods;
-
-  /// True once the gateway's firmware is known to predate what this app
-  /// expects. Drives the compatibility banner.
-  bool get firmwareIsOld {
-    final v = (stationInfo?['version'] ?? '').toString();
-    if (v.isEmpty) return false;
-    return compareFirmware(v, kMinFirmware) < 0;
-  }
-
-  /// Characteristics this build uses that the connected gateway does not
-  /// expose. Empty on an up-to-date station.
-  List<String> get missingFeatures => [
-        if (!faultsSupported) 'Faults',
-        if (!locksSupported) 'Pod Locks',
-        if (!healthSupported) 'Health',
-      ];
 
   /// Replies still waiting to be matched to a [sendAndAwait] caller.
   final List<_PendingReply> _pending = [];
@@ -2285,52 +2237,6 @@ class _StaleBannerState extends State<StaleBanner> {
   }
 }
 
-/// Warns when the gateway predates this app, instead of letting panels come
-/// up silently empty.
-Widget firmwareBanner(BleService ble) {
-  if (ble.state != ConnectionState.connected) return const SizedBox.shrink();
-  final old = ble.firmwareIsOld;
-  final missing = ble.missingFeatures;
-  if (!old && missing.isEmpty) return const SizedBox.shrink();
-
-  final v = (ble.stationInfo?['version'] ?? '?').toString();
-  final c = Palette.warn;
-  return Container(
-    width: double.infinity,
-    margin: const EdgeInsets.only(bottom: 10),
-    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-    decoration: BoxDecoration(
-      color: c.withValues(alpha: 0.12),
-      border: Border.all(color: c, width: 1.2),
-      borderRadius: BorderRadius.circular(10),
-    ),
-    child: Row(children: [
-      Icon(Icons.system_update_alt, size: 18, color: c),
-      const SizedBox(width: 10),
-      Expanded(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text('OLDER FIRMWARE',
-                style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w900,
-                    color: c,
-                    fontFamily: AppFonts.mono)),
-            Text(
-              [
-                if (old) 'Station runs $v, this app expects $kMinFirmware or newer.',
-                if (missing.isNotEmpty) 'Not available: ${missing.join(', ')}.',
-              ].join(' '),
-              style: TextStyle(fontSize: 11, color: Palette.text),
-            ),
-          ],
-        ),
-      ),
-    ]),
-  );
-}
-
 Widget _mainErrorBanner(MainFault m, {VoidCallback? onTap}) {
   final c = _sevColor(m.sev);
   return Container(
@@ -2416,7 +2322,6 @@ class DashboardTab extends StatelessWidget {
           // Freshness first: a fault banner means nothing if the data behind
           // it stopped arriving ten minutes ago.
           StaleBanner(ble: ble),
-          firmwareBanner(ble),
           // MAIN ERROR banner — the one fault to act on first.
           if (worst != null) _mainErrorBanner(worst, onTap: onOpenDiagnostics),
           // Link health straight off Station Info. These three drive most
