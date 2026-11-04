@@ -1,7 +1,7 @@
 name: bss_gateway_monitor
 description: BSS IoT Gateway BLE Monitor — ESP32-S3
 publish_to: 'none'
-version: 1.1.0+17
+version: 1.8.0+26
 
 environment:
   sdk: '>=3.0.0 <4.0.0'
@@ -10,6 +10,7 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
+  crypto: ^3.0.3
   flutter_blue_plus: ^1.31.15
   permission_handler: ^11.3.0
   shared_preferences: ^2.2.2
@@ -52,3 +53,29 @@ flutter:
   assets:
     - assets/app_icon.png
     - assets/splash.png
+
+  # Bundled so text renders identically on every handset. A bare
+  # fontFamily: 'monospace' is a request the OEM answers however it likes.
+  fonts:
+    - family: Inter
+      fonts:
+        - asset: assets/fonts/Inter-Regular.ttf
+          weight: 400
+        - asset: assets/fonts/Inter-Medium.ttf
+          weight: 500
+        - asset: assets/fonts/Inter-SemiBold.ttf
+          weight: 600
+        - asset: assets/fonts/Inter-Bold.ttf
+          weight: 700
+        - asset: assets/fonts/Inter-ExtraBold.ttf
+          weight: 800
+    - family: IBMPlexMono
+      fonts:
+        - asset: assets/fonts/IBMPlexMono-Regular.ttf
+          weight: 400
+        - asset: assets/fonts/IBMPlexMono-Medium.ttf
+          weight: 500
+        - asset: assets/fonts/IBMPlexMono-SemiBold.ttf
+          weight: 600
+        - asset: assets/fonts/IBMPlexMono-Bold.ttf
+          weight: 700

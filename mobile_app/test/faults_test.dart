@@ -101,12 +101,12 @@ void main() {
       }
     });
 
-    test('withSlot matches the firmware main.msg composition', () {
-      // Firmware: snprintf(msg, "Slot %u %s", slot, Fault_PodText(b))
+    test('withPod matches the firmware main.msg composition', () {
+      // Firmware: snprintf(msg, "Pod %u %s", slot, Fault_PodText(b))
       final f = decodePod(1 << 1, 2).single;
-      expect(f.withSlot, 'Slot 2 lock failed to open');
+      expect(f.withPod, 'Pod 2 lock failed to open');
       // And a station fault carries no prefix.
-      expect(decodeStation(1 << 4).single.withSlot, 'RS485/STM32 link dead');
+      expect(decodeStation(1 << 4).single.withPod, 'RS485/STM32 link dead');
     });
 
     test('sentence capitalises without mutating the wire text', () {
@@ -327,6 +327,41 @@ void main() {
       final s = mk('A', 0, t);
       expect(s.isStale(t.add(const Duration(seconds: 3))), isFalse);
       expect(s.isStale(t.add(const Duration(seconds: 9))), isTrue);
+    });
+  });
+
+  group('displayCode is the firmware error name', () {
+    test('a comm-lost pod chips as POD_OFFLINE on every slot', () {
+      // Replaces the old POD-01 numbering, which named the BIT and so read
+      // as a pod number it was not.
+      for (final slot in [1, 2, 3, 6]) {
+        expect(decodePod(0x01, slot).single.displayCode, 'POD_OFFLINE');
+      }
+    });
+
+    test('each pod bit chips as its own name', () {
+      expect(decodePod(0x02, 1).single.displayCode, 'LOCK_FAIL');
+      expect(decodePod(0x04, 1).single.displayCode, 'LOCK_STUCK');
+      expect(decodePod(0x40, 1).single.displayCode, 'OVER_TEMP');
+    });
+
+    test('station faults use their own names too', () {
+      final sta = decodeStation(0x01).single;
+      expect(sta.displayCode, sta.wordCode);
+      expect(sta.displayCode, isNot(startsWith('STA-')));
+    });
+
+    test('code and bit are untouched by the display change', () {
+      // displayCode must stay cosmetic: bit is parsed back out of code, and
+      // wordCode is derived from bit.
+      final f = decodePod(0x01, 4).single;
+      expect(f.code, 'POD-01');
+      expect(f.bit, 0);
+      expect(f.displayCode, f.wordCode);
+    });
+
+    test('the pod number is still carried by withPod beside the chip', () {
+      expect(decodePod(0x01, 2).single.withPod, 'Pod 2 BMS comm lost');
     });
   });
 }

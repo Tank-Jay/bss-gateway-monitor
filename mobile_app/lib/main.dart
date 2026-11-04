@@ -4,6 +4,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:crypto/crypto.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -15,6 +16,13 @@ import 'package:share_plus/share_plus.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:fl_chart/fl_chart.dart';
 import 'faults.dart';
+import 'fixes.dart';
+import 'mesh.dart';
+import 'health.dart';
+import 'theme.dart';
+import 'sections.dart';
+import 'testkit.dart';
+import 'test_tab.dart';
 
 // ══════════════════════════════════════════════════════════════
 //  BLE UUIDs — must match BLE_handler.h
@@ -22,7 +30,12 @@ import 'faults.dart';
 /// Firmware's pod-array cap (BLE_MAX_PODS in src/BLE_Handler/BLE_handler.h).
 /// This is the ceiling Pod Select accepts — NOT the number of pods that exist,
 /// which is a runtime value the gateway reports as total_pods.
-const int kBleMaxPods = 5;
+///
+/// Six, per the header. Spec 3.3 says to write "1"..."5", but BLE_handler.cpp
+/// validates `podNum < 1 || podNum > BLE_MAX_PODS` and BLE_MAX_PODS is 6, so
+/// the doc is one short and a 6-pod station would have had an unreachable
+/// slot. Following the header.
+const int kBleMaxPods = 6;
 
 class BleUuids {
   static final svcInfo     = Guid('e1ec0001-1234-4321-abcd-0123456789ab');
@@ -36,6 +49,10 @@ class BleUuids {
   static final charCommand = Guid('e1ec0301-1234-4321-abcd-0123456789ab');
   static final charResponse= Guid('e1ec0302-1234-4321-abcd-0123456789ab');
   static final charFaults  = Guid('e1ec0401-1234-4321-abcd-0123456789ab');
+  // Added with the connect-snapshot firmware. Both are OPTIONAL: an older
+  // gateway simply does not expose them and the app must still work.
+  static final charLocks   = Guid('e1ec0204-1234-4321-abcd-0123456789ab');
+  static final charHealth  = Guid('e1ec0402-1234-4321-abcd-0123456789ab');
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -56,46 +73,48 @@ class _Colors {
   });
 }
 
-const _darkColors = _Colors(
-  bg: Color(0xFF0F1923),
-  card: Color(0xFF1A2733),
-  border: Color(0xFF2A3A4A),
-  accent: Color(0xFF00D4AA),
-  text: Color(0xFFE0E8F0),
-  textDim: Color(0xFF8899AA),
-  success: Color(0xFF00CC66),
-  warn: Color(0xFFFFAA00),
-  danger: Color(0xFFFF4444),
-  volt: Color(0xFF4FC3F7),
-  curr: Color(0xFFFFB74D),
-  soc: Color(0xFF81C784),
-  soh: Color(0xFFCE93D8),
-  temp: Color(0xFFEF5350),
-  cycle: Color(0xFF90A4AE),
-  cap: Color(0xFF4DD0E1),
-  dataBg: Color(0xFF0F1923),
-  logBg: Color(0xFF0A0F14),
+final _darkColors = _Colors(
+  bg: AppTokens.dark.bg,            // --bg      #0D0D0F
+  card: AppTokens.dark.card,        // --card    #17171C
+  border: AppTokens.dark.border,    // --border  rgba(255,255,255,.09)
+  accent: AppTokens.dark.gold,      // --gold    #C9A96E
+  text: AppTokens.dark.text,        // --text
+  textDim: AppTokens.dark.textMid,  // --text-mid
+  success: AppTokens.dark.green,    // --green   #22D3A4
+  warn: AppTokens.dark.amber,       // --amber   #F59E0B
+  danger: AppTokens.dark.red,       // --red     #FF6B6B
+  // Data series. The first five ride the stylesheet's own ramp; cycle and
+  // cap are the two extra hues the web app never needed, tuned to sit in it.
+  volt: AppTokens.dark.blue,        // --blue    #818CF8
+  curr: AppTokens.dark.amber,
+  soc: AppTokens.dark.green,
+  soh: AppTokens.dark.goldMid,
+  temp: AppTokens.dark.red,
+  cycle: const Color(0xFF8B8B9A),
+  cap: const Color(0xFF5EC8D8),
+  dataBg: AppTokens.dark.card2,     // --card-2  #1E1E25
+  logBg: AppTokens.dark.console,    // .console  #08080A
 );
 
-const _lightColors = _Colors(
-  bg: Color(0xFFF0F4F8),
-  card: Color(0xFFFFFFFF),
-  border: Color(0xFFD0DAE6),
-  accent: Color(0xFF00A882),
-  text: Color(0xFF1A2733),
-  textDim: Color(0xFF5A7080),
-  success: Color(0xFF00A855),
-  warn: Color(0xFFE09000),
-  danger: Color(0xFFE03333),
-  volt: Color(0xFF0288D1),
-  curr: Color(0xFFEF6C00),
-  soc: Color(0xFF388E3C),
-  soh: Color(0xFF7B1FA2),
-  temp: Color(0xFFD32F2F),
-  cycle: Color(0xFF546E7A),
-  cap: Color(0xFF00838F),
-  dataBg: Color(0xFFE8F0F8),
-  logBg: Color(0xFFE0E8F0),
+final _lightColors = _Colors(
+  bg: AppTokens.light.bg,           // --bg      #F7F6F3
+  card: AppTokens.light.card,       // --card    #ffffff
+  border: AppTokens.light.border,   // --border  #e5e7eb
+  accent: AppTokens.light.gold,     // --gold    #D4654A (terracotta, not gold)
+  text: AppTokens.light.text,       // --text    #111827
+  textDim: AppTokens.light.textMid, // --text-mid #4b5563
+  success: AppTokens.light.green,   // --green   #15803d
+  warn: AppTokens.light.amber,      // --amber   #b45309
+  danger: AppTokens.light.red,      // --red     #dc2626
+  volt: AppTokens.light.blue,       // --blue    #4f46e5
+  curr: AppTokens.light.amber,
+  soc: AppTokens.light.green,
+  soh: AppTokens.light.goldDark,
+  temp: AppTokens.light.red,
+  cycle: const Color(0xFF6B7280),
+  cap: const Color(0xFF0E7490),
+  dataBg: AppTokens.light.card2,    // --card-2  #F4F3EF
+  logBg: AppTokens.light.console,   // .console  #faf9f6
 );
 
 /// Theme controller — notifier-driven so toggle rebuilds entire app.
@@ -187,6 +206,91 @@ class AlarmThresholds {
 }
 
 final AlarmThresholds alarmThresholds = AlarmThresholds();
+
+// ══════════════════════════════════════════════════════════════
+//  Station layout - how many bays are actually fitted
+// ══════════════════════════════════════════════════════════════
+//
+// The master reports a fixed pod count regardless of what is installed, so a
+// two-bay cabinet publishes four pods that will never answer and the app
+// renders four permanent CRITICAL POD_OFFLINE faults. Standing red that can
+// never be cleared teaches operators to ignore the fault screen, which is
+// worse than showing nothing at all.
+//
+// Keyed by station id, because one phone serves a site of differently
+// populated cabinets.
+class StationLayout {
+  static final ValueNotifier<int> revision = ValueNotifier(0);
+  static final Map<String, int> _fitted = {};
+  static final Map<String, int> _cells = {};
+
+  static String _fKey(String sid) => 'fitted_pods_$sid';
+  static String _cKey(String sid) => 'pack_cells_$sid';
+
+  /// 0 means "not configured": every pod the station reports is treated as
+  /// fitted, which is the old behaviour and the only safe default.
+  static int fittedFor(String sid) => _fitted[sid] ?? 0;
+
+  /// Cells per pack, 0 when unknown. Feeds the cell-count integrity check,
+  /// which skips rather than guesses when this is unset.
+  static int cellsFor(String sid) => _cells[sid] ?? 0;
+
+  static Future<void> loadFor(String sid) async {
+    if (sid.isEmpty || _fitted.containsKey(sid)) return;
+    final p = await SharedPreferences.getInstance();
+    _fitted[sid] = p.getInt(_fKey(sid)) ?? 0;
+    _cells[sid] = p.getInt(_cKey(sid)) ?? 0;
+    revision.value++;
+  }
+
+  static Future<void> setFitted(String sid, int n) async {
+    if (sid.isEmpty) return;
+    _fitted[sid] = n;
+    final p = await SharedPreferences.getInstance();
+    await p.setInt(_fKey(sid), n);
+    revision.value++;
+  }
+
+  static Future<void> setCells(String sid, int n) async {
+    if (sid.isEmpty) return;
+    _cells[sid] = n;
+    final p = await SharedPreferences.getInstance();
+    await p.setInt(_cKey(sid), n);
+    revision.value++;
+  }
+}
+
+// ══════════════════════════════════════════════════════════════
+//  Firmware compatibility
+// ══════════════════════════════════════════════════════════════
+
+/// The build this app was written against. Older gateways still connect -
+/// every optional characteristic is already guarded - but panels come up
+/// empty and the operator deserves to be told why rather than left guessing,
+/// the way Station Health did.
+const String kMinFirmware = '1.4.2';
+
+/// Negative when [a] is older than [b]. Tolerates "1.4" and "v1.4.2".
+int compareFirmware(String a, String b) {
+  List<int> parse(String v) {
+    var s = v.trim();
+    if (s.startsWith('v') || s.startsWith('V')) s = s.substring(1);
+    final parts = s
+        .split(RegExp(r'[.\-+]'))
+        .map((p) => int.tryParse(p.replaceAll(RegExp(r'[^0-9]'), '')) ?? 0)
+        .toList();
+    while (parts.length < 3) {
+      parts.add(0);
+    }
+    return parts;
+  }
+
+  final pa = parse(a), pb = parse(b);
+  for (var i = 0; i < 3; i++) {
+    if (pa[i] != pb[i]) return pa[i].compareTo(pb[i]);
+  }
+  return 0;
+}
 
 // ══════════════════════════════════════════════════════════════
 //  Known devices — remember BSS gateways by MAC with custom labels
@@ -357,6 +461,7 @@ class BssApp extends StatelessWidget {
       valueListenable: themeModeNotifier,
       builder: (_, mode, __) {
         final isLight = mode == ThemeMode.light;
+        Tone.light = isLight;   // keeps theme.dart's token lookups in step
         SystemChrome.setSystemUIOverlayStyle(SystemUiOverlayStyle(
           statusBarColor: Palette.card,
           statusBarIconBrightness: isLight ? Brightness.dark : Brightness.light,
@@ -373,18 +478,10 @@ class BssApp extends StatelessWidget {
     );
   }
 
-  ThemeData _buildTheme(bool dark) {
-    final c = dark ? _darkColors : _lightColors;
-    return ThemeData(
-      useMaterial3: true,
-      brightness: dark ? Brightness.dark : Brightness.light,
-      scaffoldBackgroundColor: c.bg,
-      fontFamily: 'Roboto',
-      colorScheme: dark
-        ? ColorScheme.dark(primary: c.accent, surface: c.card, error: c.danger)
-        : ColorScheme.light(primary: c.accent, surface: c.card, error: c.danger),
-    );
-  }
+  /// Appearance lives entirely in theme.dart, which is a port of the
+  /// Electica Service stylesheet. Nothing about how the monitor behaves
+  /// is decided here.
+  ThemeData _buildTheme(bool dark) => buildAppTheme(dark);
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -401,10 +498,28 @@ class _LoginScreenState extends State<LoginScreen> {
   final _passCtrl = TextEditingController();
   String _err = '';
 
-  static const _creds = [
-    {'user': 'Jaytank', 'pass': 'Jay@2526'},
-    {'user': 'admin',   'pass': 'admin'},
+  // Salted SHA-256 of "user:password", so the APK no longer ships the
+  // passwords in readable form.
+  //
+  // Be clear about what this is and is not. It stops someone reading the
+  // credentials straight out of `strings` on the APK. It does NOT make this
+  // real authentication: the check still runs entirely on the phone, the
+  // gateway verifies nothing, and anyone willing to patch the app walks
+  // straight past it. Proper auth needs the station to hold the secret and
+  // verify it over BLE - see doc/md/BLE_App_Feature_And_Test_Plan.md.
+  //
+  // That matters here because this app can open cabinet doors and rewrite
+  // WiFi and MQTT settings.
+  static const _salt = 'bss-gateway-monitor';
+  static const _credHashes = <String>[
+    // Jaytank
+    '2864e4427e51483c218eec0257a0fe90223cfd18bf7c8745e51ef1a9f318d8d4',
+    // admin
+    'babdbd15ec17e167a0e3cfe8e4c454cb54cd1856d0ee458fa58ef8496670783b',
   ];
+
+  static String _hash(String user, String pass) =>
+      sha256.convert(utf8.encode('$_salt|$user|$pass')).toString();
 
   @override
   void initState() {
@@ -422,7 +537,7 @@ class _LoginScreenState extends State<LoginScreen> {
   void _doLogin() async {
     final u = _userCtrl.text.trim();
     final p = _passCtrl.text;
-    final ok = _creds.any((c) => c['user'] == u && c['pass'] == p);
+    final ok = _credHashes.contains(_hash(u, p));
     if (ok) {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool('bss_auth', true);
@@ -437,7 +552,7 @@ class _LoginScreenState extends State<LoginScreen> {
 
   void _goHome() {
     Navigator.of(context).pushReplacement(
-      MaterialPageRoute(builder: (_) => const HomeScreen()),
+      MaterialPageRoute(builder: (_) => const SectionScreen()),
     );
   }
 
@@ -541,18 +656,38 @@ class UpdateInfo {
   UpdateInfo({required this.latestVersion, required this.apkUrl, required this.releaseNotes, required this.releasePageUrl});
 }
 
+/// When this APK was built, injected at build time:
+///
+///   flutter build apk --release --dart-define=BUILD_STAMP="$(date ...)"
+///
+/// Two APKs built from the same pubspec version are otherwise identical from
+/// inside the app, which makes "did the new build actually install?" an
+/// unanswerable question on a phone. The default marks a build that forgot
+/// the flag, rather than quietly showing a wrong date.
+const String kBuildStamp =
+    String.fromEnvironment('BUILD_STAMP', defaultValue: 'local build');
+
 class UpdateChecker {
   static const String repo = 'Tank-Jay/bss-gateway-monitor';
   static String _currentVersion = '1.0.0';
+  static String _currentBuild = '0';
 
   static Future<void> init() async {
     try {
       final info = await PackageInfo.fromPlatform();
       _currentVersion = info.version;
+      _currentBuild = info.buildNumber;
     } catch (_) {}
   }
 
   static String get currentVersion => _currentVersion;
+
+  /// The `+N` half of the pubspec version.
+  static String get currentBuild => _currentBuild;
+
+  /// What to show the operator: `v1.8.0+26 · 2026-11-03 18:35`.
+  static String get fullVersionLabel =>
+      'v$_currentVersion+$_currentBuild · $kBuildStamp';
 
   static List<int> _parseVersion(String v) {
     // "v1.0.2-build8" -> [1, 0, 2];  "1.0.1" -> [1, 0, 1]
@@ -614,10 +749,19 @@ class BleService extends ChangeNotifier {
   // the six above because it must stay OPTIONAL — see the completeness check
   // in connectToDevice(), which would otherwise refuse older gateways.
   BluetoothCharacteristic? charFaults;
+  // Pod Locks (e1ec0204) and Health (e1ec0402) arrived with the connect-snapshot
+  // firmware. Optional for the same reason charFaults is: refusing to connect to
+  // a gateway that predates them would strand every station in the field that
+  // has not been flashed yet.
+  BluetoothCharacteristic? charLocks, charHealth;
 
   ConnectionState state = ConnectionState.disconnected;
   String? deviceName;
   int readCount = 0;
+
+  /// When the last Pod Summary frame arrived, notify or read. Drives the
+  /// LIVE badge — a blinking LIVE over a frozen card is worse than none.
+  DateTime? lastSummaryAt;
   int selectedPod = 1;
 
   Map<String, dynamic>? stationInfo;
@@ -627,6 +771,16 @@ class BleService extends ChangeNotifier {
 
   /// Latest Diagnostics payload per station id. Upsert-only — see FaultsStore.
   final FaultsStore faults = FaultsStore();
+
+  /// Latest lock frame, and the station's own health record. Null until the
+  /// gateway sends one — which the connect snapshot does within ~360 ms.
+  PodLockSet? locks;
+  StationHealth? health;
+
+  /// Set once the gateway is seen to expose the newer characteristics, so the
+  /// UI can say "needs newer firmware" instead of showing a blank panel.
+  bool locksSupported = false;
+  bool healthSupported = false;
 
   /// True once the gateway has been seen to expose the Diagnostics service.
   /// Older firmware has no e1ec0004, and the UI says so rather than showing an
@@ -660,9 +814,154 @@ class BleService extends ChangeNotifier {
     }
   }
 
+  // ── Commissioning / test kit (testkit.dart) ──
+  //
+  // Held on the service, not on the tab, so a soak run keeps counting while
+  // the operator is looking at another screen. A monitor that only runs while
+  // you are watching it is no monitor at all.
+  final LinkMonitor    link     = LinkMonitor();
+  final SelfTestRunner selfTest = SelfTestRunner();
+  final SoakSession    soak     = SoakSession();
+
+  String get stationId => (stationInfo?['station_id'] ?? '').toString();
+
+  /// Expected cells per pack. Null means the cell-count check is skipped
+  /// rather than guessed at.
+  int? get expectedCells {
+    final n = StationLayout.cellsFor(stationId);
+    return n > 0 ? n : null;
+  }
+
+  /// How many bays the operator says are actually installed. Falls back to
+  /// whatever the station reports when it has not been configured.
+  int get fittedPods {
+    final n = StationLayout.fittedFor(stationId);
+    return (n > 0 && n <= totalPods) ? n : totalPods;
+  }
+
+  /// False for a bay that is not installed, so the UI can show it as absent
+  /// instead of as a permanently failing pod.
+  bool isFitted(int pod) => pod >= 1 && pod <= fittedPods;
+
+  /// True once the gateway's firmware is known to predate what this app
+  /// expects. Drives the compatibility banner.
+  bool get firmwareIsOld {
+    final v = (stationInfo?['version'] ?? '').toString();
+    if (v.isEmpty) return false;
+    return compareFirmware(v, kMinFirmware) < 0;
+  }
+
+  /// Characteristics this build uses that the connected gateway does not
+  /// expose. Empty on an up-to-date station.
+  List<String> get missingFeatures => [
+        if (!faultsSupported) 'Faults',
+        if (!locksSupported) 'Pod Locks',
+        if (!healthSupported) 'Health',
+      ];
+
+  /// Replies still waiting to be matched to a [sendAndAwait] caller.
+  final List<_PendingReply> _pending = [];
+
+  /// Samples the link's signal strength while connected. Two seconds is often
+  /// enough to see a slope as the engineer walks around the cabinet, and slow
+  /// enough that it costs nothing.
+  Timer? _rssiTimer;
+
+  void _startRssiSampling() {
+    _rssiTimer?.cancel();
+    _rssiTimer = Timer.periodic(const Duration(seconds: 2), (_) async {
+      final d = device;
+      if (d == null) return;
+      try {
+        link.markRssi(await d.readRssi());
+      } catch (_) {
+        // A failed RSSI read is not worth a log line every two seconds.
+      }
+    });
+  }
+
+  /// Write a command and wait for the gateway's answer on Response.
+  ///
+  /// The Response characteristic is a single shared channel: every reply for
+  /// every caller arrives on it, unlabelled. So the match is done on the verb
+  /// plus, where the payload carries one, the slot - which is enough because
+  /// the gateway holds only one pod command at a time anyway.
+  Future<Map<String, dynamic>?> sendAndAwait(
+    String payload, {
+    Duration timeout = const Duration(seconds: 6),
+  }) async {
+    if (charCommand == null) return null;
+
+    String? verb;
+    int? slot;
+    try {
+      final m = json.decode(payload);
+      if (m is Map<String, dynamic>) {
+        verb = commandVerb(m);
+        slot = (m['slot'] as num?)?.toInt();
+      }
+    } catch (_) {
+      verb = payload.trim();
+    }
+
+    final pending = _PendingReply(verb, slot);
+    _pending.add(pending);
+
+    await sendCommand(payload);
+
+    try {
+      return await pending.completer.future.timeout(timeout);
+    } on TimeoutException {
+      log(LogType.err, 'No reply to ${verb ?? payload} within '
+          '${timeout.inSeconds}s');
+      return null;
+    } finally {
+      _pending.remove(pending);
+    }
+  }
+
+  /// Offer a decoded Response payload to whoever is waiting for it.
+  void _resolvePending(Map<String, dynamic> decoded) {
+    if (_pending.isEmpty) return;
+    final verb = commandVerb(decoded);
+    final slot = (decoded['slot'] as num?)?.toInt();
+    for (final p in List<_PendingReply>.from(_pending)) {
+      if (p.matches(verb, slot)) {
+        if (!p.completer.isCompleted) p.completer.complete(decoded);
+        _pending.remove(p);
+        return;
+      }
+    }
+  }
+
   final List<LogEntry> logs = [];
   StreamSubscription<List<int>>? _summarySub, _responseSub, _faultsSub;
+  StreamSubscription<List<int>>? _locksSub, _healthSub;
   StreamSubscription<BluetoothConnectionState>? _connSub;
+
+  // ── Auto-reconnect (BLE_App_Integration.md §1) ──
+  //
+  // The gateway no longer times the session out and re-advertises the moment a
+  // client drops — "10-minute idle timeout REMOVED" in BLE_handler.cpp. So a
+  // lost link is almost always transient: the phone went out of range, or the
+  // radio glitched. The doc's step 6 is simply "just reconnect", and doing it
+  // automatically saves the operator re-picking the station from a scan list
+  // every time they walk behind the cabinet.
+
+  /// Set when the *user* asked to disconnect, so the retry below does not
+  /// immediately undo it.
+  bool _userDisconnect = false;
+
+  /// Non-zero while a retry cycle is in progress. Doubles as the flag that
+  /// tells a failed [connectToDevice] whether it was a retry (schedule the
+  /// next one) or the user's first manual attempt (report and stop).
+  int _reconnectAttempt = 0;
+  Timer? _reconnectTimer;
+
+  static const int _reconnectMaxAttempts = 5;
+
+  /// True between a dropped link and the next retry firing.
+  bool get autoReconnecting => _reconnectTimer != null;
 
   void log(LogType t, String msg) {
     logs.add(LogEntry(DateTime.now(), t, msg));
@@ -723,6 +1022,9 @@ class BleService extends ChangeNotifier {
 
   /// Connect to a user-selected device.
   Future<void> connectToDevice(BluetoothDevice target) async {
+    // Any connect attempt — manual or retried — clears the "user wanted out"
+    // latch, so a later drop is treated as a fault rather than as intent.
+    _userDisconnect = false;
     try {
       await stopScanning();
       device = target;
@@ -737,8 +1039,15 @@ class BleService extends ChangeNotifier {
       _connSub = device!.connectionState.listen((s) {
         if (s == BluetoothConnectionState.disconnected) {
           log(LogType.info, 'Device disconnected');
+          // Recorded before anything else: a drop is the single most important
+          // event a soak run can capture, and _cleanup() below wipes the
+          // context that explains it.
+          if (!_userDisconnect) link.noteDisconnect();
+          // Captured before _cleanup(), which nulls `device`.
+          final dropped = device;
           _setState(ConnectionState.disconnected);
           _cleanup();
+          if (!_userDisconnect && dropped != null) _scheduleReconnect(dropped);
         }
       });
 
@@ -748,6 +1057,18 @@ class BleService extends ChangeNotifier {
         log(LogType.info, 'MTU negotiated: $mtu bytes');
       } catch (e) {
         log(LogType.err, 'MTU request failed: $e');
+      }
+
+      // Android caches the GATT table per MAC address. A phone that met a
+      // build of this gateway from before the Diagnostics service existed
+      // keeps serving the old 3-service table, so e1ec0004 is never
+      // discovered and the Faults tab insists the firmware predates it.
+      if (Platform.isAndroid) {
+        try {
+          await device!.clearGattCache();
+        } catch (e) {
+          log(LogType.info, 'GATT cache flush skipped: $e');
+        }
       }
 
       // Discover services
@@ -764,6 +1085,7 @@ class BleService extends ChangeNotifier {
             if (c.uuid == BleUuids.charSummary) charSummary = c;
             else if (c.uuid == BleUuids.charSelect) charSelect = c;
             else if (c.uuid == BleUuids.charDetail) charDetail = c;
+            else if (c.uuid == BleUuids.charLocks) charLocks = c;
           }
         } else if (s.uuid == BleUuids.svcControl) {
           for (final c in s.characteristics) {
@@ -773,13 +1095,21 @@ class BleService extends ChangeNotifier {
         } else if (s.uuid == BleUuids.svcDiag) {
           for (final c in s.characteristics) {
             if (c.uuid == BleUuids.charFaults) charFaults = c;
+            else if (c.uuid == BleUuids.charHealth) charHealth = c;
           }
         }
       }
 
       if (charStation == null || charSummary == null || charSelect == null ||
           charDetail == null || charCommand == null || charResponse == null) {
-        log(LogType.err, 'Missing one or more characteristics');
+        log(LogType.err, 'Missing characteristics: ${[
+          if (charStation == null) 'station',
+          if (charSummary == null) 'summary',
+          if (charSelect == null) 'select',
+          if (charDetail == null) 'detail',
+          if (charCommand == null) 'command',
+          if (charResponse == null) 'response',
+        ].join(', ')}');
         await device!.disconnect();
         return;
       }
@@ -795,10 +1125,23 @@ class BleService extends ChangeNotifier {
           podSummary = json.decode(txt) as Map<String, dynamic>;
           readCount++;
           _recordSample(podSummary);
+          link.mark(LinkChannel.summary);
+          lastSummaryAt = DateTime.now();
           log(LogType.rx, 'SUMMARY (${txt.length}B)');
           notifyListeners();
         } catch (e) { log(LogType.err, 'Summary parse: $e'); }
       });
+
+      // Prime the card from a READ. e1ec0201 is READ + NOTIFY, and until now
+      // the app only ever subscribed: if the CCCD write was rejected, or the
+      // MTU stayed at 23 so every notify truncated and json.decode threw, the
+      // card sat on "waiting" forever with nothing the operator could tap.
+      // The listener above picks this response up via lastValueStream.
+      try {
+        await charSummary!.read();
+      } catch (e) {
+        log(LogType.err, 'Summary prime: $e');
+      }
 
       // Subscribe to Response notify
       await charResponse!.setNotifyValue(true);
@@ -808,13 +1151,28 @@ class BleService extends ChangeNotifier {
           final txt = utf8.decode(val);
           log(LogType.rx, 'RESPONSE: $txt');
           lastCmdResponse = txt;
+          link.mark(LinkChannel.response);
 
-          // Route op:"params" to the params handler; others are just status.
+          // Route the params reply; everything else is just status.
+          // Read the verb under either key: the gateway renamed it "op" -> "cmd"
+          // and a fleet is rarely reflashed all at once.
           try {
             final decoded = json.decode(txt);
-            if (decoded is Map<String, dynamic> && decoded['op'] == 'params') {
+            if (decoded is Map<String, dynamic>) {
+              // First, before anything below returns early. The params branch
+              // used to bail out here, which left a sendAndAwait("get_params")
+              // caller waiting for a reply that had already arrived and been
+              // consumed.
+              _resolvePending(decoded);
+            }
+            if (decoded is Map<String, dynamic> &&
+                commandVerb(decoded) == 'params') {
               _handleParamsResponse(decoded);
               return;
+            }
+            if (decoded is Map<String, dynamic>) {
+              final fx = FixResult.fromResponse(decoded);
+              if (fx != null) _handleFixResult(fx);
             }
           } catch (_) {}
 
@@ -850,6 +1208,7 @@ class BleService extends ChangeNotifier {
               }
               faults.upsert(sf);
               readCount++;
+              link.mark(LinkChannel.faults);
               log(LogType.rx, 'FAULTS ${sf.sid} (${txt.length}B)');
               notifyListeners();
             } catch (e) { log(LogType.err, 'Faults parse: $e'); }
@@ -863,8 +1222,108 @@ class BleService extends ChangeNotifier {
         log(LogType.info, 'No Diagnostics service — gateway firmware predates it');
       }
 
+      // ── Pod Locks (e1ec0204) ──
+      // Every pod's door in one payload, pushed in the connect snapshot and
+      // then at 1 Hz. Subscribed here rather than polled: a door changes state
+      // in the middle of a swap, not on our schedule.
+      if (charLocks != null) {
+        locksSupported = true;
+        try {
+          await charLocks!.setNotifyValue(true);
+          _locksSub = charLocks!.onValueReceived.listen((val) {
+            if (val.isEmpty) return;
+            try {
+              final txt = utf8.decode(val);
+              final decoded = json.decode(txt);
+              if (decoded is! Map) return;
+              final ls = PodLockSet.fromJson(
+                  decoded.cast<String, dynamic>(), DateTime.now());
+              if (ls == null) {
+                log(LogType.err, 'LOCKS frame missing station_id (${txt.length}B)');
+                return;
+              }
+              locks = ls;
+              readCount++;
+              link.mark(LinkChannel.locks);
+              log(LogType.rx, 'LOCKS open=${ls.openPods} (${txt.length}B)');
+              notifyListeners();
+            } catch (e) { log(LogType.err, 'Locks parse: $e'); }
+          });
+          log(LogType.info, 'Pod Locks streaming');
+        } catch (e) {
+          log(LogType.err, 'Locks subscribe: $e');
+        }
+      } else {
+        locksSupported = false;
+        log(LogType.info, 'No Pod Locks characteristic — gateway firmware predates it');
+      }
+
+      // ── Health (e1ec0402) ──
+      // The same JSON the gateway publishes to the MQTT .../health topic, from
+      // one builder in the firmware. Pushed on the fault-bitmap EDGE as well as
+      // every 10 s, so a fault reaches the phone the moment it is raised rather
+      // than at the end of the interval.
+      if (charHealth != null) {
+        healthSupported = true;
+        try {
+          await charHealth!.setNotifyValue(true);
+          _healthSub = charHealth!.onValueReceived.listen((val) {
+            if (val.isEmpty) return;
+            try {
+              final txt = utf8.decode(val);
+              final decoded = json.decode(txt);
+              if (decoded is! Map) return;
+              final h = StationHealth.fromJson(
+                  decoded.cast<String, dynamic>(), DateTime.now());
+              if (h == null) {
+                log(LogType.err, 'HEALTH frame missing station_id (${txt.length}B)');
+                return;
+              }
+              health = h;
+              readCount++;
+              link.mark(LinkChannel.health);
+              log(LogType.rx,
+                  'HEALTH ${h.stationId} ${h.bitmapHex} (${txt.length}B)');
+              notifyListeners();
+            } catch (e) { log(LogType.err, 'Health parse: $e'); }
+          });
+          log(LogType.info, 'Health streaming');
+
+          // Prime it, the same way Pod Summary is primed, and for a sharper
+          // reason. Health is the only characteristic the gateway does not
+          // stream: BLE_handler.cpp pushes it once in the connect snapshot
+          // and then only when the fault bitmap CHANGES. Health is also the
+          // last thing this method subscribes to, so when the snapshot fires
+          // before that subscribe lands, the one and only push is gone and
+          // the panel sits on "Waiting for the first health frame..." until
+          // a fault happens to come or go.
+          //
+          // Locks and Faults survive the same race because they repeat at
+          // 1 Hz. Health has nothing to repeat, so it gets a read instead.
+          // e1ec0402 is READ + NOTIFY and HealthCallback fills the value on
+          // read, and onValueReceived above picks the response up.
+          try {
+            await charHealth!.read();
+          } catch (e) {
+            log(LogType.err, 'Health prime: $e');
+          }
+        } catch (e) {
+          log(LogType.err, 'Health subscribe: $e');
+        }
+      } else {
+        healthSupported = false;
+        log(LogType.info, 'No Health characteristic — gateway firmware predates it');
+      }
+
       _setState(ConnectionState.connected);
       log(LogType.info, 'Connected successfully!');
+      // Only a retry counts as a reconnect. A first connect is just a connect,
+      // and logging it as a recovery would inflate every soak report.
+      if (_reconnectAttempt > 0) link.noteReconnect();
+      _startRssiSampling();
+      // A good link ends the retry cycle, so the next drop gets a full budget
+      // of attempts rather than inheriting a nearly-exhausted counter.
+      _reconnectAttempt = 0;
 
       // Remember this device so it shows up as quick-connect next time
       KnownDevicesStore.remember(
@@ -877,11 +1336,57 @@ class BleService extends ChangeNotifier {
 
     } catch (e) {
       log(LogType.err, 'Connect failed: $e');
+      // Release the link. The gateway only re-advertises after a real
+      // disconnect, so an abandoned half-open connection makes it invisible
+      // to the next scan and the operator cannot even re-pick it.
+      try { await device?.disconnect(); } catch (_) {}
+      _cleanup();
       _setState(ConnectionState.disconnected);
+      // Only keep retrying if we were already in a retry cycle. A failed
+      // *manual* connect stops here — the user is standing there and can see
+      // the error, and silently looping would hide a wrong device pick.
+      if (_reconnectAttempt > 0 && !_userDisconnect) _scheduleReconnect(target);
     }
   }
 
+  /// Queue the next auto-reconnect attempt, with a widening delay.
+  void _scheduleReconnect(BluetoothDevice target) {
+    if (_reconnectAttempt >= _reconnectMaxAttempts) {
+      log(LogType.err,
+          'Auto-reconnect gave up after $_reconnectAttempt attempts — tap CONNECT to retry');
+      _reconnectAttempt = 0;
+      notifyListeners();
+      return;
+    }
+    _reconnectAttempt++;
+
+    // 2, 4, 6, 8, 10 s. Not instant on purpose: the gateway restarts
+    // advertising on a timer of its own after a disconnect (the adv-restart
+    // block in BLE_handler.cpp), so an immediate retry can beat it to the air
+    // and fail for no reason.
+    final delay = Duration(seconds: 2 * _reconnectAttempt);
+    log(LogType.info,
+        'Auto-reconnect in ${delay.inSeconds}s (attempt $_reconnectAttempt/$_reconnectMaxAttempts)');
+
+    _reconnectTimer?.cancel();
+    _reconnectTimer = Timer(delay, () {
+      _reconnectTimer = null;
+      if (_userDisconnect) return;
+      connectToDevice(target);
+    });
+    notifyListeners();
+  }
+
+  /// Stop any retry cycle. Called for every deliberate disconnect.
+  void _cancelReconnect() {
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _reconnectAttempt = 0;
+  }
+
   Future<void> disconnect() async {
+    _userDisconnect = true;
+    _cancelReconnect();
     try { await device?.disconnect(); } catch (_) {}
     _cleanup();
   }
@@ -890,16 +1395,35 @@ class BleService extends ChangeNotifier {
     _summarySub?.cancel();
     _responseSub?.cancel();
     _faultsSub?.cancel();
+    _locksSub?.cancel();
+    _healthSub?.cancel();
     _connSub?.cancel();
     device = null;
     charStation = charSummary = charSelect = charDetail = charCommand = charResponse = null;
-    charFaults = null;
+    charFaults = charLocks = charHealth = null;
+    locks = null;
+    health = null;
     deviceName = null;
-    // Fault entries are cleared on disconnect rather than left on screen: the
-    // firmware force-disconnects every 10 minutes, and stale fault data shown
-    // as current is worse than showing nothing.
+    // Fault entries are cleared on disconnect rather than left on screen —
+    // stale fault data shown as current is worse than showing nothing. (The
+    // original reason, a 10-minute forced session timeout, is gone: the
+    // firmware now holds the link open indefinitely. Clearing still stands,
+    // because a drop now means out-of-range or a fault, and neither is a
+    // reason to trust the last frame.)
     faults.clear();
     faultsSupported = false;
+    // Cooldowns are per-session: a fix sent to the station we just
+    // left says nothing about the next one we connect to.
+    fixCooldowns.clear();
+    lastFixResult = null;
+    _cooldownTick?.cancel();
+    _cooldownTick = null;
+    _rssiTimer?.cancel();
+    _rssiTimer = null;
+    // Anyone parked in sendAndAwait() now has nothing to wait for. Dropping
+    // the matchers lets their timeout fire and return null, which the callers
+    // already handle; completing them here with a fake reply would not.
+    _pending.clear();
   }
 
   Future<void> readStationInfo() async {
@@ -911,6 +1435,9 @@ class BleService extends ChangeNotifier {
       stationInfo = json.decode(txt) as Map<String, dynamic>;
       readCount++;
       log(LogType.rx, 'STATION (${txt.length}B)');
+      // The saved bay count and pack size are keyed by station id, which we
+      // only learn here, so this is the first moment they can be loaded.
+      await StationLayout.loadFor(stationId);
       notifyListeners();
     } catch (e) { log(LogType.err, 'Station read: $e'); }
   }
@@ -927,7 +1454,7 @@ class BleService extends ChangeNotifier {
     return list is List ? list.length : 0;
   }
 
-  /// Slots the pod pager should offer.
+  /// Pods the pod pager should offer.
   ///
   /// Driven by what the gateway reports, per spec §7 ("render whatever
   /// total_pods you receive, don't hard-code 5"). Falls back to the firmware
@@ -986,7 +1513,43 @@ class BleService extends ChangeNotifier {
     } catch (e) { log(LogType.err, 'Pod Select: $e'); }
   }
 
+  /// Read Pod Summary on demand.
+  ///
+  /// Relying on the notify alone left no way back from a failed
+  /// subscription, which is the likeliest cause of a permanently empty
+  /// dashboard.
+  Future<void> readPodSummary() async {
+    if (charSummary == null) return;
+    // lastValueStream replays read responses, so when the subscription is
+    // live the listener has already decoded this frame; decoding it here too
+    // would double-count readCount and log every frame twice.
+    if (_summarySub != null) {
+      try {
+        await charSummary!.read();
+      } catch (e) {
+        log(LogType.err, 'Summary read: $e');
+      }
+      return;
+    }
+    try {
+      log(LogType.tx, 'READ Pod Summary');
+      final val = await charSummary!.read();
+      final txt = utf8.decode(val);
+      podSummary = json.decode(txt) as Map<String, dynamic>;
+      readCount++;
+      lastSummaryAt = DateTime.now();
+      _recordSample(podSummary);
+      log(LogType.rx, 'SUMMARY (${txt.length}B)');
+      notifyListeners();
+    } catch (e) {
+      log(LogType.err, 'Summary read: $e');
+    }
+  }
+
   Future<void> readPodDetail() async {
+    // A failed read must not leave the previous pod's numbers on screen.
+    podDetail = null;
+    notifyListeners();
     if (charSelect != null) {
       try { await charSelect!.write(utf8.encode('$selectedPod'), withoutResponse: false); } catch (_) {}
     }
@@ -1018,6 +1581,69 @@ class BleService extends ChangeNotifier {
     } catch (e) { log(LogType.err, 'CMD: $e'); }
   }
 
+  // ── Fault-fix ops (spec §3.5) ──
+
+  /// Which Fix buttons are damped right now.
+  final FixCooldowns fixCooldowns = FixCooldowns();
+
+  /// The gateway's answer to the most recent fix, for the snackbar.
+  FixResult? lastFixResult;
+
+  /// Drives the countdown on the buttons. Runs only while something is
+  /// cooling — a permanent 1 Hz rebuild of the Diagnostics list would be a
+  /// silly thing to leave running on a connected phone.
+  Timer? _cooldownTick;
+
+  Future<void> sendFix(FixAction a) async {
+    if (charCommand == null) return;
+    final at = DateTime.now();
+    // Second line of defence. The button is already disabled while cooling,
+    // but a queued tap or a programmatic caller must not slip past §3.5's
+    // "do not re-enable until the fault clears or ~5 s pass".
+    if (fixCooldowns.isCooling(a.key, at)) return;
+
+    fixCooldowns.mark(a.key, at);
+    _startCooldownTick();
+    log(LogType.tx, 'FIX ${a.label}: ${a.payload}');
+    notifyListeners();
+
+    await sendCommand(a.payload);
+  }
+
+  void _startCooldownTick() {
+    _cooldownTick ??= Timer.periodic(const Duration(seconds: 1), (t) {
+      notifyListeners();
+      if (!_anyCooling) {
+        t.cancel();
+        _cooldownTick = null;
+      }
+    });
+  }
+
+  /// Note this walks only *active* faults: once a bit clears, its button is
+  /// gone from the UI, so the tick stops on its own. That is §3.5's other exit
+  /// condition ("until the fault clears") falling out for free.
+  bool get _anyCooling {
+    final now = DateTime.now();
+    for (final c in faults.allActive) {
+      for (final a in fixesFor(c, totalPods: totalPods)) {
+        if (fixCooldowns.isCooling(a.key, now)) return true;
+      }
+    }
+    return false;
+  }
+
+  void _handleFixResult(FixResult fx) {
+    lastFixResult = fx;
+    log(fx.ok ? LogType.rx : LogType.err,
+        'FIX ${fx.op}${fx.code.isEmpty ? '' : ' ${fx.code}'}: ${fx.message}');
+    // A rejected op changed nothing on the gateway, so holding the button for
+    // the full 5 s would only delay the operator seeing the error and trying
+    // something else. Accepted ops keep their cooldown.
+    if (!fx.ok) fixCooldowns.release(fx.key);
+    notifyListeners();
+  }
+
   // ── Parameter editing (get_params, set_param, save_reboot) ──
 
   /// Currently-loaded params from firmware (null until readParams() runs).
@@ -1028,7 +1654,8 @@ class BleService extends ChangeNotifier {
   Future<void> requestParams() async {
     if (charCommand == null) { log(LogType.err, 'Not connected'); return; }
     try {
-      await charCommand!.write(utf8.encode('{"op":"get_params"}'), withoutResponse: false);
+      await charCommand!.write(utf8.encode(buildCommand('get_params')),
+          withoutResponse: false);
       log(LogType.tx, 'get_params');
     } catch (e) { log(LogType.err, 'get_params: $e'); }
   }
@@ -1037,7 +1664,7 @@ class BleService extends ChangeNotifier {
   Future<void> setParam(String key, String value) async {
     if (charCommand == null) { log(LogType.err, 'Not connected'); return; }
     try {
-      final payload = json.encode({'op': 'set_param', 'key': key, 'value': value});
+      final payload = buildCommand('set_param', {'key': key, 'value': value});
       await charCommand!.write(utf8.encode(payload), withoutResponse: false);
       log(LogType.tx, 'set $key');
     } catch (e) { log(LogType.err, 'set_param: $e'); }
@@ -1046,7 +1673,8 @@ class BleService extends ChangeNotifier {
   Future<void> saveAndReboot() async {
     if (charCommand == null) return;
     try {
-      await charCommand!.write(utf8.encode('{"op":"save_reboot"}'), withoutResponse: false);
+      await charCommand!.write(utf8.encode(buildCommand('save_reboot')),
+          withoutResponse: false);
       log(LogType.tx, 'save_reboot');
     } catch (e) { log(LogType.err, 'save_reboot: $e'); }
   }
@@ -1074,6 +1702,23 @@ class LogEntry {
   final LogType type;
   final String msg;
   LogEntry(this.ts, this.type, this.msg);
+}
+
+/// One caller parked inside [BleService.sendAndAwait].
+class _PendingReply {
+  final String? verb;
+  final int? slot;
+  final Completer<Map<String, dynamic>> completer = Completer();
+
+  _PendingReply(this.verb, this.slot);
+
+  bool matches(String? replyVerb, int? replySlot) {
+    if (!replyMatchesRequest(verb, replyVerb)) return false;
+    // Only discriminate on slot when the reply actually echoes one. The
+    // rejection replies ("pod out of range") sometimes do not.
+    if (slot != null && replySlot != null && slot != replySlot) return false;
+    return true;
+  }
 }
 
 class PodSample {
@@ -1126,6 +1771,9 @@ class _HomeScreenState extends State<HomeScreen> {
   void _refresh() => setState(() {});
 
   Color _connColor() {
+    // A pending auto-reconnect is amber, not red: the link is coming back on
+    // its own and a red "CONNECT" chip would invite a tap that cancels it.
+    if (_ble.autoReconnecting) return Palette.warn;
     switch (_ble.state) {
       case ConnectionState.connected: return Palette.success;
       case ConnectionState.connecting:
@@ -1135,6 +1783,7 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   String _connLabel() {
+    if (_ble.autoReconnecting) return 'RECONNECTING...';
     switch (_ble.state) {
       case ConnectionState.connected: return 'DISCONNECT';
       case ConnectionState.connecting: return 'CONNECTING...';
@@ -1146,13 +1795,16 @@ class _HomeScreenState extends State<HomeScreen> {
   /// Faults tab icon, badged with the active fault count so a problem is
   /// visible from any tab without opening Diagnostics.
   Widget _diagIcon(bool active) {
-    final n = _ble.faults.activeCount;
+    final visible = _ble.faults.allActive
+        .where((f) => f.isStation || _ble.isFitted(f.slot))
+        .toList();
+    final n = visible.length;
     final icon = Icon(
       active ? Icons.health_and_safety : Icons.health_and_safety_outlined,
       size: 20,
     );
     if (n == 0) return icon;
-    final c = _ble.faults.anyCritical ? Palette.danger : Palette.warn;
+    final c = visible.any((f) => f.sev >= 2) ? Palette.danger : Palette.warn;
     return Stack(clipBehavior: Clip.none, children: [
       icon,
       Positioned(
@@ -1197,6 +1849,7 @@ class _HomeScreenState extends State<HomeScreen> {
       DashboardTab(ble: _ble, onOpenDiagnostics: () => setState(() => _tabIdx = 2)),
       PodDetailTab(ble: _ble),
       DiagnosticsTab(ble: _ble),
+      TestTab(ble: _ble),
       if (devMode) LogTab(ble: _ble),
       SettingsTab(ble: _ble),
     ];
@@ -1226,7 +1879,13 @@ class _HomeScreenState extends State<HomeScreen> {
             GestureDetector(
               onTap: () {
                 if (_ble.state == ConnectionState.connected) { _ble.disconnect(); }
-                else if (_ble.state == ConnectionState.disconnected) { _showDevicePicker(); }
+                else if (_ble.state == ConnectionState.disconnected) {
+                  // Taking manual control cancels the pending retry first —
+                  // otherwise its timer fires part-way through the picker's
+                  // scan and the two fight over the radio.
+                  if (_ble.autoReconnecting) _ble.disconnect();
+                  _showDevicePicker();
+                }
               },
               child: Container(
                 padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
@@ -1287,6 +1946,7 @@ class _HomeScreenState extends State<HomeScreen> {
           const BottomNavigationBarItem(icon: Icon(Icons.battery_charging_full_outlined, size: 20), activeIcon: Icon(Icons.battery_charging_full, size: 20), label: 'Pods'),
           BottomNavigationBarItem(
             icon: _diagIcon(false), activeIcon: _diagIcon(true), label: 'Faults'),
+          const BottomNavigationBarItem(icon: Icon(Icons.fact_check_outlined, size: 20), activeIcon: Icon(Icons.fact_check, size: 20), label: 'Test'),
           if (devMode)
             const BottomNavigationBarItem(icon: Icon(Icons.list_alt_outlined, size: 20), activeIcon: Icon(Icons.list_alt, size: 20), label: 'Log'),
           const BottomNavigationBarItem(icon: Icon(Icons.person_outlined, size: 20), activeIcon: Icon(Icons.person, size: 20), label: 'Profile'),
@@ -1354,7 +2014,7 @@ class _DataItem extends StatelessWidget {
           Text(label.toUpperCase(),
             style: TextStyle(fontSize: 10, color: Palette.textDim, letterSpacing: 0.5, fontWeight: FontWeight.w600)),
           const SizedBox(height: 4),
-          Text(value, style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: color ?? Palette.text, fontFamily: 'monospace')),
+          Text(value, style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: color ?? Palette.text, fontFamily: AppFonts.mono)),
           if (unit.isNotEmpty) Text(unit, style: TextStyle(fontSize: 10, color: Palette.textDim)),
         ],
       ),
@@ -1389,8 +2049,8 @@ Widget _faultChip(FaultCode f) {
     child: Row(mainAxisSize: MainAxisSize.min, children: [
       Icon(_sevIcon(f.sev), size: 12, color: c),
       const SizedBox(width: 5),
-      Text(f.code,
-        style: TextStyle(fontSize: 10, fontWeight: FontWeight.w900, color: c, fontFamily: 'monospace')),
+      Text(f.displayCode,
+        style: TextStyle(fontSize: 10, fontWeight: FontWeight.w900, color: c, fontFamily: AppFonts.mono)),
       const SizedBox(width: 5),
       // Flexible so a long label at a large system text scale ellipsises
       // instead of overflowing the chip — Wrap gives the Row unbounded width,
@@ -1409,6 +2069,268 @@ Widget _faultChip(FaultCode f) {
 /// Hidden only when code == "OK". Deliberately NOT hidden on sev == 0: STA-10
 /// (low memory) is a real INFO fault that also reports sev 0, so gating on
 /// severity would silently swallow it.
+/// On-demand lock release for one slot.
+///
+/// Separate from the fault-driven Fix buttons on purpose: the commonest reason
+/// to unlock is that a customer cannot get their battery out, which reports no
+/// fault at all. Shown on the pod page even when the slot is offline or empty,
+/// because a stuck lock on an empty bay is exactly when this is needed.
+Widget _unlockCard(BuildContext context, BleService ble, int podNum) {
+  final action = unlockActionFor(podNum, totalPods: ble.totalPods);
+
+  if (action == null) {
+    // Pod beyond what the station reports, or no summary yet. Say which,
+    // rather than showing a button the gateway would reject.
+    return _Card(
+      title: const Text('LOCK'),
+      child: Text(
+        ble.totalPods > 0
+            ? 'Pod $podNum is not one of this station\'s ${ble.totalPods} pods.'
+            : 'Waiting for the pod summary before offering an unlock.',
+        style: TextStyle(fontSize: 11, color: Palette.textDim, height: 1.5),
+      ),
+    );
+  }
+
+  final left = ble.fixCooldowns.remaining(action.key, DateTime.now());
+  final cooling = left > 0;
+  final connected = ble.state == ConnectionState.connected;
+
+  return _Card(
+    title: const Text('LOCK'),
+    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Text(
+        'Pulses the lock GPIO for pod $podNum. Works whether or not the pod '
+        'reports a fault.',
+        style: TextStyle(fontSize: 11, color: Palette.textDim, height: 1.5),
+      ),
+      const SizedBox(height: 12),
+      SizedBox(
+        width: double.infinity,
+        height: 46,
+        child: OutlinedButton.icon(
+          onPressed: (cooling || !connected)
+              ? null
+              : () => _runFix(context, ble, action),
+          icon: Icon(Icons.lock_open,
+            size: 18, color: cooling || !connected ? Palette.textDim : Palette.warn),
+          label: Text(
+            !connected
+                ? 'NOT CONNECTED'
+                : cooling
+                    ? 'UNLOCK SLOT $podNum   ${left}s'
+                    : 'UNLOCK SLOT $podNum',
+            style: TextStyle(
+              fontWeight: FontWeight.w900,
+              fontSize: 13,
+              letterSpacing: 0.8,
+              color: cooling || !connected ? Palette.textDim : Palette.warn,
+            ),
+          ),
+          style: OutlinedButton.styleFrom(
+            side: BorderSide(
+              color: cooling || !connected ? Palette.border : Palette.warn),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+          ),
+        ),
+      ),
+    ]),
+  );
+}
+
+/// WiFi / MQTT / SD chips plus RSSI, from Station Info (spec §6 Screen A header).
+///
+/// The firmware sends these as the strings "yes"/"no", not booleans — see
+/// BLE_BuildStationJson in BLE_handler.cpp — so anything that is not exactly
+/// "yes" reads as down rather than being coerced.
+Widget _healthChips(Map<String, dynamic> s) {
+  Widget chip(String label, bool up, IconData icon) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+        decoration: BoxDecoration(
+          color: (up ? Palette.success : Palette.danger).withValues(alpha: 0.13),
+          border: Border.all(color: up ? Palette.success : Palette.danger),
+          borderRadius: BorderRadius.circular(20),
+        ),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          Icon(icon, size: 13, color: up ? Palette.success : Palette.danger),
+          const SizedBox(width: 5),
+          Text(label,
+            style: TextStyle(
+              fontSize: 10,
+              fontWeight: FontWeight.w800,
+              letterSpacing: 0.5,
+              color: up ? Palette.success : Palette.danger)),
+        ]),
+      );
+
+  final rssi = (s['wifi_rssi'] as num?)?.toInt();
+  // -67 dBm is the usual floor for reliable streaming; -80 is close to unusable.
+  final rssiColor = rssi == null
+      ? Palette.textDim
+      : rssi >= -67
+          ? Palette.success
+          : rssi >= -80
+              ? Palette.warn
+              : Palette.danger;
+
+  return Padding(
+    padding: const EdgeInsets.only(bottom: 12),
+    child: Wrap(spacing: 8, runSpacing: 8, children: [
+      chip('WIFI', s['wifi'] == 'yes', Icons.wifi),
+      chip('MQTT', s['mqtt'] == 'yes', Icons.cloud_outlined),
+      chip('SD', s['sd'] == 'yes', Icons.sd_card_outlined),
+      if (rssi != null)
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+          decoration: BoxDecoration(
+            color: rssiColor.withValues(alpha: 0.13),
+            border: Border.all(color: rssiColor),
+            borderRadius: BorderRadius.circular(20),
+          ),
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            Icon(Icons.signal_cellular_alt, size: 13, color: rssiColor),
+            const SizedBox(width: 5),
+            Text('$rssi dBm',
+              style: TextStyle(
+                fontSize: 10,
+                fontWeight: FontWeight.w800,
+                color: rssiColor,
+                fontFamily: AppFonts.mono)),
+          ]),
+        ),
+    ]),
+  );
+}
+
+/// Says plainly when the numbers below have stopped arriving.
+///
+/// The app used to hold the last reading on screen forever. A 30 minute CAN
+/// capture we looked at had the BMS go silent 16 seconds in, and every value
+/// still looked perfectly valid - nothing anywhere said the stream had died.
+/// A stale number presented as live is worse than no number.
+///
+/// Rebuilds itself on a 1 s tick, because staleness is a function of elapsed
+/// time and nothing else fires an event when data simply stops.
+class StaleBanner extends StatefulWidget {
+  final BleService ble;
+  const StaleBanner({super.key, required this.ble});
+
+  @override
+  State<StaleBanner> createState() => _StaleBannerState();
+}
+
+class _StaleBannerState extends State<StaleBanner> {
+  Timer? _tick;
+
+  @override
+  void initState() {
+    super.initState();
+    _tick = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _tick?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ble = widget.ble;
+    if (ble.state != ConnectionState.connected) return const SizedBox.shrink();
+
+    final last = ble.lastSummaryAt;
+    final fresh = LinkMonitor.freshnessOf(last);
+    if (fresh == Freshness.live) return const SizedBox.shrink();
+
+    final secs = last == null ? null : DateTime.now().difference(last).inSeconds;
+    final dead = fresh == Freshness.dead || fresh == Freshness.none;
+    final c = dead ? Palette.danger : Palette.warn;
+
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: c.withValues(alpha: 0.15),
+        border: Border.all(color: c, width: 1.2),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Row(children: [
+        Icon(dead ? Icons.cloud_off : Icons.schedule, size: 18, color: c),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(dead ? 'NO DATA' : 'DATA STALE',
+                  style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w900,
+                      color: c,
+                      fontFamily: AppFonts.mono)),
+              Text(
+                secs == null
+                    ? 'No telemetry has arrived on this link.'
+                    : 'Last update ${secs}s ago. Values below are not live.',
+                style: TextStyle(fontSize: 11, color: Palette.text),
+              ),
+            ],
+          ),
+        ),
+      ]),
+    );
+  }
+}
+
+/// Warns when the gateway predates this app, instead of letting panels come
+/// up silently empty.
+Widget firmwareBanner(BleService ble) {
+  if (ble.state != ConnectionState.connected) return const SizedBox.shrink();
+  final old = ble.firmwareIsOld;
+  final missing = ble.missingFeatures;
+  if (!old && missing.isEmpty) return const SizedBox.shrink();
+
+  final v = (ble.stationInfo?['version'] ?? '?').toString();
+  final c = Palette.warn;
+  return Container(
+    width: double.infinity,
+    margin: const EdgeInsets.only(bottom: 10),
+    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+    decoration: BoxDecoration(
+      color: c.withValues(alpha: 0.12),
+      border: Border.all(color: c, width: 1.2),
+      borderRadius: BorderRadius.circular(10),
+    ),
+    child: Row(children: [
+      Icon(Icons.system_update_alt, size: 18, color: c),
+      const SizedBox(width: 10),
+      Expanded(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('OLDER FIRMWARE',
+                style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w900,
+                    color: c,
+                    fontFamily: AppFonts.mono)),
+            Text(
+              [
+                if (old) 'Station runs $v, this app expects $kMinFirmware or newer.',
+                if (missing.isNotEmpty) 'Not available: ${missing.join(', ')}.',
+              ].join(' '),
+              style: TextStyle(fontSize: 11, color: Palette.text),
+            ),
+          ],
+        ),
+      ),
+    ]),
+  );
+}
+
 Widget _mainErrorBanner(MainFault m, {VoidCallback? onTap}) {
   final c = _sevColor(m.sev);
   return Container(
@@ -1429,14 +2351,14 @@ Widget _mainErrorBanner(MainFault m, {VoidCallback? onTap}) {
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Row(children: [
               Text(m.code,
-                style: TextStyle(fontSize: 11, fontWeight: FontWeight.w900, color: c, fontFamily: 'monospace')),
+                style: TextStyle(fontSize: 11, fontWeight: FontWeight.w900, color: c, fontFamily: AppFonts.mono)),
               const SizedBox(width: 6),
               Text(_sevLabel(m.sev),
                 style: TextStyle(fontSize: 9, fontWeight: FontWeight.w900, color: c, letterSpacing: 1)),
             ]),
             const SizedBox(height: 2),
             // msg is rendered verbatim — firmware already prefixes pod faults
-            // with "Slot N ", so composing our own prefix would double it.
+            // with "Pod N ", so composing our own prefix would double it.
             Text(m.msg.isEmpty ? 'Fault reported' : m.msg,
               style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: Palette.text)),
           ]),
@@ -1445,12 +2367,6 @@ Widget _mainErrorBanner(MainFault m, {VoidCallback? onTap}) {
       ]),
     ),
   );
-}
-
-Widget _statusBadge(String? v) {
-  if (v == 'yes') return Text('YES', style: TextStyle(color: Palette.success, fontWeight: FontWeight.w700, fontSize: 18));
-  if (v == 'no') return Text('NO', style: TextStyle(color: Palette.danger, fontWeight: FontWeight.w700, fontSize: 18));
-  return Text('--', style: TextStyle(color: Palette.text, fontWeight: FontWeight.w700, fontSize: 18));
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -1470,12 +2386,17 @@ class DashboardTab extends StatelessWidget {
     final s = ble.stationInfo;
     final p = ble.podSummary;
     final station = ble.faults.primary;
+    // Spec §6: with several sids reporting, the top-level banner takes the
+    // highest severity across all of them — not whichever station happened to
+    // notify first. worstMain already ignores stations reporting OK.
+    final worst = ble.faults.worstMain;
 
     return RefreshIndicator(
       color: Palette.accent,
       backgroundColor: Palette.card,
       onRefresh: () async {
         await ble.readStationInfo();
+        await ble.readPodSummary();
         await ble.readFaults();
       },
       child: SingleChildScrollView(
@@ -1492,9 +2413,15 @@ class DashboardTab extends StatelessWidget {
                 textAlign: TextAlign.center,
               ),
             ),
+          // Freshness first: a fault banner means nothing if the data behind
+          // it stopped arriving ten minutes ago.
+          StaleBanner(ble: ble),
+          firmwareBanner(ble),
           // MAIN ERROR banner — the one fault to act on first.
-          if (station != null && !station.main.isOk)
-            _mainErrorBanner(station.main, onTap: onOpenDiagnostics),
+          if (worst != null) _mainErrorBanner(worst, onTap: onOpenDiagnostics),
+          // Link health straight off Station Info. These three drive most
+          // "why is it not reporting" calls, and §6 asks for them in the header.
+          if (s != null) _healthChips(s),
           _Card(
             title: const Text('STATION INFO'),
             action: _refreshBtn(() => ble.readStationInfo()),
@@ -1510,6 +2437,8 @@ class DashboardTab extends StatelessWidget {
                   _DataItem(label: 'Station ID', value: '${s['station_id'] ?? '--'}', color: Palette.accent),
                   _DataItem(label: 'Slaves', value: '${s['slaves'] ?? '--'}', unit: 'pods', color: Palette.cap),
                   _DataItem(label: 'IP', value: '${s['ip'] ?? '--'}', color: Palette.volt),
+                  _DataItem(label: 'AP', value: '${s['wifi_ssid'] ?? '--'}', color: Palette.accent),
+                  _DataItem(label: 'Free Heap', value: '${s['free_heap'] ?? '--'}', unit: 'B', color: Palette.cap),
                   _DataItem(label: 'Faults', value: '0x${(s['fault'] as num? ?? 0).toInt().toRadixString(16).toUpperCase().padLeft(2,'0')}',
                     color: (s['fault'] as num? ?? 0) == 0 ? Palette.success : Palette.danger),
                 ],
@@ -1523,20 +2452,31 @@ class DashboardTab extends StatelessWidget {
                   Text('MAC', style: TextStyle(fontSize: 10, color: Palette.textDim, fontWeight: FontWeight.w700, letterSpacing: 1)),
                   const SizedBox(height: 4),
                   Text('${s['mac'] ?? '--'}',
-                    style: TextStyle(fontSize: 14, color: Palette.volt, fontWeight: FontWeight.w700, fontFamily: 'monospace')),
+                    style: TextStyle(fontSize: 14, color: Palette.volt, fontWeight: FontWeight.w700, fontFamily: AppFonts.mono)),
                 ]),
               ),
             ]),
           ),
           _Card(
-            title: Row(children: const [Text('POD SUMMARY'), SizedBox(width: 8), _LiveDot()]),
-            action: _refreshBtn(() {/* auto-notify handles it */}, label: 'LIVE'),
+            title: Row(children: [
+              const Text('POD SUMMARY'),
+              const SizedBox(width: 8),
+              // Gated on a real frame, the way the faults card already is.
+              if (ble.lastSummaryAt != null &&
+                  DateTime.now().difference(ble.lastSummaryAt!) < kFaultStale)
+                const _LiveDot()
+              else
+                Text('STALE',
+                  style: TextStyle(
+                    fontSize: 10, color: Palette.warn, fontWeight: FontWeight.w700)),
+            ]),
+            action: _refreshBtn(() => ble.readPodSummary(), label: 'LIVE'),
             child: p == null ? _noData(hint: 'Waiting for auto-notify...') : Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Padding(
                   padding: const EdgeInsets.only(bottom: 8),
-                  child: Text('Total Pods: ${p['total_pods'] ?? 0}', style: TextStyle(fontSize: 11, color: Palette.textDim, fontFamily: 'monospace')),
+                  child: Text('Total Pods: ${p['total_pods'] ?? 0}', style: TextStyle(fontSize: 11, color: Palette.textDim, fontFamily: AppFonts.mono)),
                 ),
                 if (p['pods'] is List) ...(p['pods'] as List).map((pod) => _podSummaryCard(pod as Map<String, dynamic>, station)).toList(),
               ],
@@ -1616,7 +2556,7 @@ class DashboardTab extends StatelessWidget {
           ],
           const Spacer(),
           Text('Relay: ${pod['relay'] ?? '--'}',
-            style: TextStyle(fontSize: 10, color: Palette.textDim, fontFamily: 'monospace')),
+            style: TextStyle(fontSize: 10, color: Palette.textDim, fontFamily: AppFonts.mono)),
         ]),
         if (pf != null && pf.hasFault) ...[
           const SizedBox(height: 7),
@@ -1646,7 +2586,7 @@ class DashboardTab extends StatelessWidget {
   Widget _statCol(String label, String val, Color color) => Expanded(child: Column(children: [
     Text(label.toUpperCase(), style: TextStyle(fontSize: 9, color: Palette.textDim, fontWeight: FontWeight.w700)),
     const SizedBox(height: 2),
-    Text(val, style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: color, fontFamily: 'monospace')),
+    Text(val, style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: color, fontFamily: AppFonts.mono)),
   ]));
 
   Widget _refreshBtn(VoidCallback onTap, {String label = 'READ'}) => GestureDetector(
@@ -1683,6 +2623,13 @@ class DiagnosticsTab extends StatelessWidget {
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.all(12),
         child: Column(children: [
+          // Health and Pod Locks come first: they are the whole-station view.
+          // The per-station fault cards below drill into one station at a time,
+          // which on a single-gateway link is the same station twice.
+          if (ble.state == ConnectionState.connected) ...[
+            _healthCard(context),
+            _locksCard(context),
+          ],
           if (ble.state != ConnectionState.connected)
             _Card(
               title: const Text('DIAGNOSTICS'),
@@ -1707,8 +2654,239 @@ class DiagnosticsTab extends StatelessWidget {
     );
   }
 
+  // ══ Health ═══════════════════════════════════════════════════════════
+  // Renders the same JSON the gateway publishes to the MQTT .../health topic,
+  // so this screen and the server dashboard cannot disagree about a fault.
+  Widget _healthCard(BuildContext context) {
+    if (!ble.healthSupported) {
+      return _Card(
+        title: const Text('STATION HEALTH'),
+        child: _noDataBox('This gateway has no Health characteristic.\n'
+            'Needs firmware with e1ec0402.'),
+      );
+    }
+    final h = ble.health;
+    if (h == null) {
+      return _Card(
+        title: const Text('STATION HEALTH'),
+        child: _noDataBox('Waiting for the first health frame...'),
+      );
+    }
+
+    final rows = <Widget>[];
+
+    // Gateway faults as chips. "No faults" is stated, not left as blank space.
+    rows.add(Wrap(spacing: 6, runSpacing: 6, children: [
+      if (h.healthy)
+        _chip('no gateway faults', Palette.success)
+      else
+        ...h.activeFaults.map((f) => _chip(f, Palette.danger)),
+    ]));
+    rows.add(const SizedBox(height: 12));
+
+    rows.add(_kv('Fault word', h.bitmapHex,
+        colour: h.healthy ? Palette.success : Palette.danger));
+    rows.add(_kv('Last reset', h.resetReason));
+    if (h.freeHeap != null) {
+      rows.add(_kv('Free heap', '${h.freeHeap} / ${h.totalHeap}'));
+    }
+    if (h.rssi != null) rows.add(_kv('WiFi RSSI', '${h.rssi} dBm'));
+    // Current firmware dropped sd_mounted from the payload, but bit 0 of the
+    // fault word still says the same thing. Without this the row rendered an
+    // empty value in red, which reads as "SD card failed" when the truth is
+    // only that the station stopped reporting the string.
+    if (h.sdMounted.isNotEmpty) {
+      rows.add(_kv('SD card', h.sdMounted,
+          colour: h.sdMounted == 'yes' ? Palette.success : Palette.danger));
+    } else {
+      final sdBad = h.flags['sd_fault'] == true;
+      rows.add(_kv('SD card', sdBad ? 'fault' : 'mounted',
+          colour: sdBad ? Palette.danger : Palette.success));
+    }
+    rows.add(_kv('Firmware', h.version));
+
+    // ── Master (STM32) ──
+    // Absent until the gateway has read the master status registers AND they
+    // passed the sanity check. "Not read yet" is the honest label - showing
+    // zeros here would look like a master reporting six dead pods.
+    rows.add(const SizedBox(height: 14));
+    rows.add(_subTitle('MASTER (STM32)'));
+    if (!h.hasMaster) {
+      rows.add(_kv('Status block', 'not read yet', colour: Palette.textDim));
+    } else {
+      rows.add(_kv('Master firmware', h.masterVersion));
+      rows.add(_kv('Pods online',
+          h.onlinePods.isEmpty ? 'none' : h.onlinePods.join(', '),
+          colour: h.onlinePods.isEmpty ? Palette.danger : Palette.success));
+      if (h.offlinePods.isNotEmpty) {
+        rows.add(_kv('Pods offline', h.offlinePods.join(', '),
+            colour: Palette.danger));
+      }
+      if (h.masterCrashed) {
+        rows.add(_kv('Watchdog reset', 'YES - the master hung',
+            colour: Palette.danger));
+      }
+      if (h.masterBrownout) {
+        rows.add(_kv('Brownout', 'yes', colour: Palette.warn));
+      }
+    }
+
+    // ── Cabinet sensors ──
+    // Each probe appears only when fitted. An absent field means "no sensor",
+    // never zero, so an unfitted probe says so in words instead of showing 0.
+    if (h.sensorFlags != null) {
+      rows.add(const SizedBox(height: 14));
+      rows.add(_subTitle('CABINET'));
+      if (!h.hasAnySensor) {
+        rows.add(_kv('Probes', 'none fitted', colour: Palette.textDim));
+      }
+      if (h.hasClimate) {
+        rows.add(_kv('Temperature', '${h.cabTempC} C'));
+        rows.add(_kv('Humidity', '${h.cabHumidity} %'));
+      }
+      if (h.hasWaterProbe) {
+        rows.add(_kv(
+            'Water',
+            h.waterAlarm
+                ? 'ALARM (${h.waterRaw} raw)'
+                : 'ok (${h.waterRaw} raw)',
+            colour: h.waterAlarm ? Palette.danger : Palette.success));
+      }
+      if (h.hasSmokeProbe) {
+        rows.add(_kv(
+            'Smoke',
+            h.smokeAlarm
+                ? 'ALARM (${h.smokeRaw} raw)'
+                : 'ok (${h.smokeRaw} raw)',
+            colour: h.smokeAlarm ? Palette.danger : Palette.success));
+      }
+    }
+
+    return _Card(
+      title: Row(children: [
+        const Text('STATION HEALTH'),
+        const SizedBox(width: 8),
+        if (h.hasUrgentAlarm)
+          _chip('ACTION NEEDED', Palette.danger)
+        else if (!h.healthy)
+          _chip('FAULTS', Palette.warn),
+      ]),
+      child:
+          Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: rows),
+    );
+  }
+
+  // ══ Pod locks ════════════════════════════════════════════════════════
+  Widget _locksCard(BuildContext context) {
+    if (!ble.locksSupported) {
+      return _Card(
+        title: const Text('POD LOCKS'),
+        child: _noDataBox('This gateway has no Pod Locks characteristic.\n'
+            'Needs firmware with e1ec0204.'),
+      );
+    }
+    final ls = ble.locks;
+    if (ls == null) {
+      return _Card(
+        title: const Text('POD LOCKS'),
+        child: _noDataBox('Waiting for the first lock frame...'),
+      );
+    }
+
+    final unexplained = ls.unexplainedOpenPods;
+
+    return _Card(
+      title: Row(children: [
+        const Text('POD LOCKS'),
+        const SizedBox(width: 8),
+        if (unexplained.isNotEmpty)
+          _chip('POD ${unexplained.join(", ")} OPEN', Palette.danger),
+      ]),
+      child: Column(children: [
+        for (final pod in (ls.byPod.keys.toList()..sort()))
+          _lockRow(ls.byPod[pod]!),
+      ]),
+    );
+  }
+
+  Widget _lockRow(PodLock l) {
+    // Open WITH a swap behind it is routine. Open with no swap is the case
+    // worth flagging: nobody asked for that door to be open.
+    final Color c = !l.isOpen
+        ? Palette.success
+        : (l.swapping ? Palette.warn : Palette.danger);
+    final String label = !l.isOpen
+        ? 'CLOSED'
+        : (l.swapping ? 'OPEN - swap ${l.swapTimeout}s' : 'OPEN - no swap');
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 5),
+      child: Row(children: [
+        SizedBox(
+            width: 46,
+            child: Text('Pod ${l.pod}',
+                style: TextStyle(
+                    fontWeight: FontWeight.w700, color: Palette.text))),
+        _chip(label, c),
+        const Spacer(),
+        Text(!ble.isFitted(l.pod)
+                ? 'not fitted'
+                : l.online ? 'online' : 'OFFLINE',
+            style: TextStyle(
+                fontSize: 11.5,
+                color: !ble.isFitted(l.pod)
+                    ? Palette.textDim
+                    : l.online ? Palette.textDim : Palette.danger)),
+      ]),
+    );
+  }
+
+  Widget _chip(String text, Color c) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+        decoration: BoxDecoration(
+          border: Border.all(color: c),
+          borderRadius: BorderRadius.circular(5),
+        ),
+        child: Text(text,
+            style:
+                TextStyle(fontSize: 11, color: c, fontWeight: FontWeight.w600)),
+      );
+
+  Widget _subTitle(String t) => Padding(
+        padding: const EdgeInsets.only(bottom: 6),
+        child: Text(t,
+            style: TextStyle(
+                fontSize: 11,
+                letterSpacing: 1.2,
+                fontWeight: FontWeight.w700,
+                color: Palette.textDim)),
+      );
+
+  Widget _kv(String k, String v, {Color? colour}) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 3),
+        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          SizedBox(
+              width: 130,
+              child: Text(k,
+                  style: TextStyle(fontSize: 12.5, color: Palette.textDim))),
+          Expanded(
+              child: Text(v,
+                  style: TextStyle(
+                      fontSize: 12.5,
+                      fontFamily: AppFonts.mono,
+                      color: colour ?? Palette.text))),
+        ]),
+      );
+
   Widget _stationCard(BuildContext context, StationFaults s) {
-    final active = s.allActive;
+    // Faults from bays that are not installed are noise, not news. The
+    // master reports a fixed pod count whatever is fitted, so an unpopulated
+    // cabinet otherwise shows a permanent row of CRITICAL POD_OFFLINE that
+    // can never be cleared - and standing red teaches people to stop reading
+    // this screen.
+    final active =
+        s.allActive.where((f) => f.isStation || ble.isFitted(f.slot)).toList();
+    final suppressed = s.allActive.length - active.length;
     final stale = s.isStale(DateTime.now());
 
     return _Card(
@@ -1722,7 +2900,8 @@ class DiagnosticsTab extends StatelessWidget {
           : null,
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         // main is pinned at the top — it is the fault to act on first.
-        if (!s.main.isOk) _mainErrorBanner(s.main),
+        if (!s.main.isOk && (s.main.slot == 0 || ble.isFitted(s.main.slot)))
+          _mainErrorBanner(s.main),
 
         if (active.isEmpty)
           Container(
@@ -1741,8 +2920,16 @@ class DiagnosticsTab extends StatelessWidget {
             child: Text('${active.length} ACTIVE FAULT${active.length == 1 ? '' : 'S'}',
               style: TextStyle(fontSize: 10, color: Palette.textDim, fontWeight: FontWeight.w700, letterSpacing: 1)),
           ),
-          ...active.map(_faultRow),
+          ...active.map((f) => _faultRow(context, f)),
         ],
+        if (suppressed > 0)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Text(
+                '$suppressed fault${suppressed == 1 ? '' : 's'} hidden from '
+                'bays not fitted (${ble.fittedPods} configured)',
+                style: TextStyle(fontSize: 10, color: Palette.textDim)),
+          ),
 
         const SizedBox(height: 10),
         _podOnlineStrip(s),
@@ -1757,14 +2944,14 @@ class DiagnosticsTab extends StatelessWidget {
               style: TextStyle(fontSize: 9, color: Palette.textDim, fontWeight: FontWeight.w700, letterSpacing: 1)),
             const SizedBox(width: 8),
             Text('0x${s.sta.toRadixString(16).toUpperCase().padLeft(8, '0')}',
-              style: TextStyle(fontSize: 11, color: Palette.text, fontFamily: 'monospace', fontWeight: FontWeight.w700)),
+              style: TextStyle(fontSize: 11, color: Palette.text, fontFamily: AppFonts.mono, fontWeight: FontWeight.w700)),
           ]),
         ),
       ]),
     );
   }
 
-  Widget _faultRow(FaultCode f) {
+  Widget _faultRow(BuildContext context, FaultCode f) {
     final c = _sevColor(f.sev);
     return Container(
       margin: const EdgeInsets.only(bottom: 6),
@@ -1775,18 +2962,21 @@ class DiagnosticsTab extends StatelessWidget {
         borderRadius: const BorderRadius.only(
           topRight: Radius.circular(6), bottomRight: Radius.circular(6)),
       ),
-      child: Row(children: [
-        Icon(_sevIcon(f.sev), size: 15, color: c),
-        const SizedBox(width: 9),
-        Text(f.code,
-          style: TextStyle(fontSize: 11, fontWeight: FontWeight.w900, color: c, fontFamily: 'monospace')),
-        const SizedBox(width: 9),
-        Expanded(
-          child: Text(f.isStation ? f.sentence : f.withSlot,
-            style: TextStyle(fontSize: 12, color: Palette.text, fontWeight: FontWeight.w600)),
-        ),
-        Text(_sevLabel(f.sev),
-          style: TextStyle(fontSize: 8.5, color: c, fontWeight: FontWeight.w900, letterSpacing: 0.5)),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          Icon(_sevIcon(f.sev), size: 15, color: c),
+          const SizedBox(width: 9),
+          Text(f.displayCode,
+            style: TextStyle(fontSize: 11, fontWeight: FontWeight.w900, color: c, fontFamily: AppFonts.mono)),
+          const SizedBox(width: 9),
+          Expanded(
+            child: Text(f.isStation ? f.sentence : f.withPod,
+              style: TextStyle(fontSize: 12, color: Palette.text, fontWeight: FontWeight.w600)),
+          ),
+          Text(_sevLabel(f.sev),
+            style: TextStyle(fontSize: 8.5, color: c, fontWeight: FontWeight.w900, letterSpacing: 0.5)),
+        ]),
+        _fixButtons(context, ble, f),
       ]),
     );
   }
@@ -1799,6 +2989,9 @@ class DiagnosticsTab extends StatelessWidget {
         style: TextStyle(fontSize: 10, color: Palette.textDim));
     }
     return Wrap(spacing: 6, runSpacing: 6, children: s.pods.map((p) {
+      if (!ble.isFitted(p.p)) {
+        return _podStripChip(p.p, 'NOT FITTED', Palette.textDim);
+      }
       final c = !p.online
           ? Palette.danger
           : (p.hasFault ? _sevColor(p.worstSev ?? 1) : Palette.success);
@@ -1811,7 +3004,7 @@ class DiagnosticsTab extends StatelessWidget {
         ),
         child: Row(mainAxisSize: MainAxisSize.min, children: [
           Text('POD ${p.p}',
-            style: TextStyle(fontSize: 10, fontWeight: FontWeight.w900, color: c, fontFamily: 'monospace')),
+            style: TextStyle(fontSize: 10, fontWeight: FontWeight.w900, color: c, fontFamily: AppFonts.mono)),
           const SizedBox(width: 6),
           Text(p.online ? (p.hasFault ? 'FAULT' : 'OK') : 'OFFLINE',
             style: TextStyle(fontSize: 9, fontWeight: FontWeight.w700, color: Palette.textDim)),
@@ -1819,6 +3012,29 @@ class DiagnosticsTab extends StatelessWidget {
       );
     }).toList());
   }
+
+  Widget _podStripChip(int pod, String label, Color c) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+        decoration: BoxDecoration(
+          color: c.withValues(alpha: 0.12),
+          border: Border.all(color: c.withValues(alpha: 0.5)),
+          borderRadius: BorderRadius.circular(6),
+        ),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          Text('POD $pod',
+              style: TextStyle(
+                  fontSize: 10,
+                  fontWeight: FontWeight.w900,
+                  color: c,
+                  fontFamily: AppFonts.mono)),
+          const SizedBox(width: 6),
+          Text(label,
+              style: TextStyle(
+                  fontSize: 9,
+                  fontWeight: FontWeight.w700,
+                  color: Palette.textDim)),
+        ]),
+      );
 
   Widget _noDataBox(String hint) => Padding(
     padding: const EdgeInsets.all(20),
@@ -1911,7 +3127,14 @@ class _PodDetailTabState extends State<PodDetailTab> {
   Widget _buildPodPage(BuildContext context, int podNum, Map<String, dynamic>? d) {
     final ble = widget.ble;
     // Only show data if it's for the currently-viewed pod
-    final data = (ble.selectedPod == podNum) ? d : null;
+    // Trust the payload's own `pod` field, not just our local selection:
+    // selectPod() updates selectedPod synchronously, before any GATT
+    // traffic, while podDetail still holds the PREVIOUS pod's JSON. Without
+    // this the header can read POD 3 OF 5 above pod 2's telemetry.
+    final int? dPod = (d?['pod'] as num?)?.toInt();
+    final bool forThisPod =
+        d != null && (dPod == podNum || (d['error'] != null && dPod == null));
+    final data = (ble.selectedPod == podNum && forThisPod) ? d : null;
     return RefreshIndicator(
       color: Palette.accent,
       backgroundColor: Palette.card,
@@ -1920,6 +3143,8 @@ class _PodDetailTabState extends State<PodDetailTab> {
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.all(12),
         child: Column(children: [
+        StaleBanner(ble: ble),
+        if (!ble.isFitted(podNum)) _notFittedCard(podNum, ble),
         _Card(
           title: Text('POD $podNum OF ${ble.podPageCount}'),
           action: GestureDetector(
@@ -1932,7 +3157,7 @@ class _PodDetailTabState extends State<PodDetailTab> {
           ),
           child: Row(
             mainAxisAlignment: MainAxisAlignment.center,
-            children: List.generate(5, (i) {
+            children: List.generate(ble.podPageCount, (i) {
               final active = podNum == (i + 1);
               return Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 4),
@@ -1955,6 +3180,89 @@ class _PodDetailTabState extends State<PodDetailTab> {
             child: Text('Swipe or tap READ', style: TextStyle(color: Palette.textDim, letterSpacing: 1), textAlign: TextAlign.center),
           ),
       ]),
+      ),
+    );
+  }
+
+  /// Shown for a bay the operator has marked as not installed, so an empty
+  /// slot reads as empty rather than as a pod that is failing to answer.
+  Widget _notFittedCard(int podNum, BleService ble) => _Card(
+        title: const Text('BAY NOT FITTED'),
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Column(children: [
+            Icon(Icons.block, color: Palette.textDim, size: 26),
+            const SizedBox(height: 8),
+            Text(
+              'Pod $podNum is outside the ${ble.fittedPods} bays configured for '
+              'this station, so no data is expected here.',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 12, color: Palette.textDim),
+            ),
+            const SizedBox(height: 4),
+            Text('Change this in Profile > Station layout.',
+                style: TextStyle(fontSize: 10, color: Palette.textDim)),
+          ]),
+        ),
+      );
+
+  /// Cross-checks the pod's own numbers against each other.
+  ///
+  /// The same checks the Test tab runs, surfaced where the data actually is:
+  /// a pack whose cells do not add up to its reported voltage should be
+  /// visible during ordinary use, not only when somebody remembers to run a
+  /// self-test. Silent when everything passes - a green tick on every screen
+  /// is noise.
+  Widget? _integrityCard(int podNum, Map<String, dynamic> d) {
+    final results = integrityChecksForPod(d, podNum,
+        expectedCells: widget.ble.expectedCells);
+    final bad = results
+        .where((r) => r.status == CheckStatus.fail || r.status == CheckStatus.warn)
+        .toList();
+    if (bad.isEmpty) return null;
+
+    final worst = bad.any((r) => r.status == CheckStatus.fail)
+        ? Palette.danger
+        : Palette.warn;
+    return _Card(
+      title: Text('DATA INTEGRITY',
+          style: TextStyle(color: worst, fontWeight: FontWeight.w800)),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          for (final r in bad)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Icon(
+                    r.status == CheckStatus.fail
+                        ? Icons.error_outline
+                        : Icons.warning_amber_outlined,
+                    size: 15,
+                    color: r.status == CheckStatus.fail
+                        ? Palette.danger
+                        : Palette.warn),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(r.name,
+                          style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: Palette.text)),
+                      Text(r.detail,
+                          style: TextStyle(
+                              fontSize: 10,
+                              color: Palette.textDim,
+                              fontFamily: AppFonts.mono)),
+                    ],
+                  ),
+                ),
+              ]),
+            ),
+        ],
       ),
     );
   }
@@ -1989,12 +3297,19 @@ class _PodDetailTabState extends State<PodDetailTab> {
           ),
         ),
         ..._podFaultCards(podNum),
+        _unlockCard(context, widget.ble, podNum),
       ];
     }
 
+    final integrity = _integrityCard(podNum, d);
+
     return [
       _socBar(d),
+      // Above the fault cards: a pack whose cells do not add up is a reason
+      // to distrust every number below, including the fault flags.
+      if (integrity != null) integrity,
       ..._podFaultCards(podNum),
+      _unlockCard(context, widget.ble, podNum),
       _Card(
         title: const Text('TELEMETRY'),
         child: GridView.count(
@@ -2062,10 +3377,17 @@ class _PodDetailTabState extends State<PodDetailTab> {
                     style: TextStyle(color: Palette.success, fontSize: 12, fontWeight: FontWeight.w700)),
                 ]),
               )
-            : Align(
-                alignment: Alignment.centerLeft,
-                child: Wrap(spacing: 6, runSpacing: 6,
-                  children: pf.decoded.map(_faultChip).toList()),
+            : Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Wrap(spacing: 6, runSpacing: 6,
+                    children: pf.decoded.map(_faultChip).toList()),
+                  // One button per fixable fault. LOCK_FAIL and LOCK_STUCK
+                  // both resolve to the same unlock pulse and share a
+                  // cooldown key, so pressing either damps both.
+                  for (final f in pf.decoded)
+                    _fixButtons(context, widget.ble, f),
+                ],
               ),
       ),
     ];
@@ -2101,7 +3423,7 @@ class _PodDetailTabState extends State<PodDetailTab> {
         Text(label, style: TextStyle(fontSize: 10, color: Palette.textDim, fontWeight: FontWeight.w700, letterSpacing: 1)),
         const Spacer(),
         Text('${last.toStringAsFixed(2)} $unit',
-          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: color, fontFamily: 'monospace')),
+          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: color, fontFamily: AppFonts.mono)),
       ]),
       const SizedBox(height: 4),
       SizedBox(
@@ -2144,8 +3466,8 @@ class _PodDetailTabState extends State<PodDetailTab> {
           Text('POD ${d['pod']} - SOC',
             style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Palette.textDim, letterSpacing: 0.5)),
           const Spacer(),
-          Text('${(soc as num).toStringAsFixed(1)} %',
-            style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700, color: _socColor(soc), fontFamily: 'monospace')),
+          Text('${soc.toStringAsFixed(1)} %',
+            style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700, color: _socColor(soc), fontFamily: AppFonts.mono)),
         ]),
         const SizedBox(height: 6),
         Container(
@@ -2182,7 +3504,7 @@ class _PodDetailTabState extends State<PodDetailTab> {
             ),
             child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
               Text('C${i+1}', style: TextStyle(fontSize: 10, color: Palette.textDim, fontWeight: FontWeight.w600)),
-              Text((mv / 1000).toStringAsFixed(3), style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: color, fontFamily: 'monospace')),
+              Text((mv / 1000).toStringAsFixed(3), style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: color, fontFamily: AppFonts.mono)),
             ]),
           );
         }),
@@ -2202,7 +3524,7 @@ class _PodDetailTabState extends State<PodDetailTab> {
             decoration: BoxDecoration(color: Palette.dataBg, borderRadius: BorderRadius.circular(6)),
             child: Column(children: [
               Text('$prefix${i+1}', style: TextStyle(fontSize: 10, color: Palette.textDim, fontWeight: FontWeight.w600)),
-              Text(t.toStringAsFixed(1), style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: color, fontFamily: 'monospace')),
+              Text(t.toStringAsFixed(1), style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: color, fontFamily: AppFonts.mono)),
             ]),
           );
         }),
@@ -2258,9 +3580,9 @@ class LogTab extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 1),
       child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text('[$ts] ', style: TextStyle(fontSize: 10, color: Palette.textDim, fontFamily: 'monospace')),
-        Text('[$prefix] ', style: TextStyle(fontSize: 10, color: color, fontFamily: 'monospace', fontWeight: FontWeight.w700)),
-        Expanded(child: Text(e.msg, style: TextStyle(fontSize: 10, color: color, fontFamily: 'monospace'))),
+        Text('[$ts] ', style: TextStyle(fontSize: 10, color: Palette.textDim, fontFamily: AppFonts.mono)),
+        Text('[$prefix] ', style: TextStyle(fontSize: 10, color: color, fontFamily: AppFonts.mono, fontWeight: FontWeight.w700)),
+        Expanded(child: Text(e.msg, style: TextStyle(fontSize: 10, color: color, fontFamily: AppFonts.mono))),
       ]),
     );
   }
@@ -2338,6 +3660,12 @@ class SettingsTab extends StatelessWidget {
                 _paramRow(context, 'WiFi Password', 'wifi_pass', ble.params!['wifi_pass'], Icons.lock, true),
                 _paramRow(context, 'MQTT Host', 'mqtt_host', ble.params!['mqtt_host'], Icons.cloud, false),
                 _paramRow(context, 'MQTT Port', 'mqtt_port', '${ble.params!['mqtt_port'] ?? '--'}', Icons.numbers, false, isNumeric: true),
+                // The firmware has always accepted these (BLE_SetParam) and
+                // Mqtt_handler passes them to client.connect(), but the app
+                // dropped them from the params dump, so a credentialed broker
+                // could not be configured from the phone at all.
+                _paramRow(context, 'MQTT User', 'mqtt_user', '${ble.params!['mqtt_user'] ?? '--'}', Icons.person, false),
+                _paramRow(context, 'MQTT Password', 'mqtt_pass', '${ble.params!['mqtt_pass'] ?? '--'}', Icons.key, true),
                 const SizedBox(height: 10),
                 SizedBox(
                   width: double.infinity,
@@ -2383,6 +3711,49 @@ class SettingsTab extends StatelessWidget {
                   value: isLight,
                   activeColor: Palette.accent,
                   onChanged: (v) => toggleTheme(v ? ThemeMode.light : ThemeMode.dark),
+                ),
+              ]);
+            },
+          ),
+        ),
+
+        // Station layout - how many bays are really there, and how big the
+        // packs are. Both are per-station and drive what the rest of the app
+        // treats as a fault rather than as an empty slot.
+        _Card(
+          title: const Text('STATION LAYOUT'),
+          child: ValueListenableBuilder<int>(
+            valueListenable: StationLayout.revision,
+            builder: (_, __, ___) {
+              final sid = ble.stationId;
+              if (sid.isEmpty) {
+                return Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 10),
+                  child: Text('Connect to a station to configure its layout.',
+                      style: TextStyle(fontSize: 11, color: Palette.textDim)),
+                );
+              }
+              final fitted = StationLayout.fittedFor(sid);
+              final cells = StationLayout.cellsFor(sid);
+              return Column(children: [
+                _layoutRow(
+                  context,
+                  'Bays fitted',
+                  fitted == 0 ? 'auto (${ble.totalPods})' : '$fitted',
+                  'Pods above this are shown as not fitted, and their faults '
+                      'are hidden. 0 means trust the station.',
+                  (v) => StationLayout.setFitted(sid, v),
+                  fitted,
+                ),
+                const SizedBox(height: 10),
+                _layoutRow(
+                  context,
+                  'Cells per pack',
+                  cells == 0 ? 'unknown' : '$cells',
+                  'Used by the cell-count integrity check, which is skipped '
+                      'while this is unset rather than guessed.',
+                  (v) => StationLayout.setCells(sid, v),
+                  cells,
                 ),
               ]);
             },
@@ -2474,7 +3845,7 @@ class SettingsTab extends StatelessWidget {
               padding: const EdgeInsets.all(10),
               decoration: BoxDecoration(color: Palette.dataBg, borderRadius: BorderRadius.circular(6)),
               child: Text(ble.lastCmdResponse,
-                style: TextStyle(fontSize: 11, color: Palette.accent, fontFamily: 'monospace')),
+                style: TextStyle(fontSize: 11, color: Palette.accent, fontFamily: AppFonts.mono)),
             ),
           ]),
         ),
@@ -2483,7 +3854,7 @@ class SettingsTab extends StatelessWidget {
         _Card(
           title: const Text('ABOUT'),
           child: Column(children: [
-            _aboutRow(Icons.phone_android, 'BSS Gateway Monitor', 'Flutter Native App · v1.0', Palette.volt),
+            _aboutRow(Icons.phone_android, 'BSS Gateway Monitor', UpdateChecker.fullVersionLabel, Palette.volt),
             _aboutRow(Icons.person, 'Developed by', 'Jay Tank', Palette.success),
             _aboutRow(Icons.settings, 'Station ID', '${ble.stationInfo?['station_id'] ?? 'Not connected'}', Palette.warn),
             _aboutRow(Icons.memory, 'Firmware', '${ble.stationInfo?['version'] ?? '--'} · ${ble.stationInfo?['fw_date'] ?? ''}', Palette.danger),
@@ -2513,7 +3884,7 @@ class SettingsTab extends StatelessWidget {
     padding: const EdgeInsets.all(10),
     decoration: BoxDecoration(color: Palette.dataBg, borderRadius: BorderRadius.circular(8)),
     child: Column(children: [
-      Text(val, style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: Palette.accent, fontFamily: 'monospace')),
+      Text(val, style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: Palette.accent, fontFamily: AppFonts.mono)),
       const SizedBox(height: 2),
       Text(label.toUpperCase(), style: TextStyle(fontSize: 10, color: Palette.textDim)),
     ]),
@@ -2536,13 +3907,66 @@ class SettingsTab extends StatelessWidget {
         )),
         SizedBox(width: 70, child: Text('${value.toStringAsFixed(0)} $unit',
           textAlign: TextAlign.right,
-          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, fontFamily: 'monospace'))),
+          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, fontFamily: AppFonts.mono))),
       ]),
     );
   }
 
+  /// One editable number with its explanation. Zero always means "not set",
+  /// never a literal zero bays or zero cells.
+  Widget _layoutRow(BuildContext context, String label, String shown,
+      String help, Future<void> Function(int) onSet, int current) {
+    return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Expanded(
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(label,
+              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700)),
+          Text(help, style: TextStyle(fontSize: 10, color: Palette.textDim)),
+        ]),
+      ),
+      const SizedBox(width: 10),
+      OutlinedButton(
+        onPressed: () async {
+          final ctrl = TextEditingController(
+              text: current == 0 ? '' : current.toString());
+          final v = await showDialog<int>(
+            context: context,
+            builder: (c) => AlertDialog(
+              backgroundColor: Palette.card,
+              title: Text(label,
+                  style: TextStyle(fontSize: 14, color: Palette.text)),
+              content: TextField(
+                controller: ctrl,
+                autofocus: true,
+                keyboardType: TextInputType.number,
+                style: TextStyle(color: Palette.text),
+                decoration: const InputDecoration(
+                    hintText: '0 to leave unset',
+                    border: OutlineInputBorder()),
+              ),
+              actions: [
+                TextButton(
+                    onPressed: () => Navigator.pop(c),
+                    child: const Text('CANCEL')),
+                ElevatedButton(
+                  onPressed: () =>
+                      Navigator.pop(c, int.tryParse(ctrl.text.trim()) ?? 0),
+                  child: const Text('SET'),
+                ),
+              ],
+            ),
+          );
+          if (v != null) await onSet(v < 0 ? 0 : v);
+        },
+        child: Text(shown, style: const TextStyle(fontSize: 12)),
+      ),
+    ]);
+  }
+
   Future<void> _promptDevPassword(BuildContext context) async {
-    const correct = 'Jay@2526';
+    // Same secret as the Jaytank login, stored hashed for the same reason:
+    // a literal here would put it straight back into `strings` on the APK.
+    const correctHash = '0c12fe5cccf09bad9a3cad2a6a3fc2f33e720a7cd29f1f8ed116ca6719145c47';
     final ctrl = TextEditingController();
     String? err;
     final ok = await showDialog<bool>(
@@ -2564,7 +3988,8 @@ class SettingsTab extends StatelessWidget {
               obscureText: true,
               autofocus: true,
               onSubmitted: (_) {
-                if (ctrl.text == correct) { Navigator.pop(ctx, true); }
+                if (sha256.convert(utf8.encode('bss-gateway-monitor|dev|${ctrl.text}'))
+                        .toString() == correctHash) { Navigator.pop(ctx, true); }
                 else { setLocal(() => err = 'Incorrect password'); }
               },
               decoration: InputDecoration(
@@ -2580,7 +4005,8 @@ class SettingsTab extends StatelessWidget {
             TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
             TextButton(
               onPressed: () {
-                if (ctrl.text == correct) { Navigator.pop(ctx, true); }
+                if (sha256.convert(utf8.encode('bss-gateway-monitor|dev|${ctrl.text}'))
+                        .toString() == correctHash) { Navigator.pop(ctx, true); }
                 else { setLocal(() => err = 'Incorrect password'); }
               },
               child: const Text('Unlock'),
@@ -2620,7 +4046,7 @@ class SettingsTab extends StatelessWidget {
       const SizedBox(width: 10),
       Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Text(title, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
-        Text(subtitle, style: TextStyle(fontSize: 11, color: Palette.textDim, fontFamily: 'monospace')),
+        Text(subtitle, style: TextStyle(fontSize: 11, color: Palette.textDim, fontFamily: AppFonts.mono)),
       ])),
     ]),
   );
@@ -2661,7 +4087,8 @@ class SettingsTab extends StatelessWidget {
       final prefs = await SharedPreferences.getInstance();
       await prefs.remove('bss_auth');
       if (context.mounted) {
-        Navigator.pushReplacement(context, MaterialPageRoute(builder: (_) => const LoginScreen()));
+        Navigator.pushAndRemoveUntil(context,
+            MaterialPageRoute(builder: (_) => const LoginScreen()), (r) => false);
       }
     }
   }
@@ -2687,7 +4114,7 @@ class SettingsTab extends StatelessWidget {
             Text(label, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700)),
             const SizedBox(height: 2),
             Text(displayValue,
-              style: TextStyle(fontSize: 11, color: Palette.textDim, fontFamily: 'monospace'),
+              style: TextStyle(fontSize: 11, color: Palette.textDim, fontFamily: AppFonts.mono),
               overflow: TextOverflow.ellipsis),
           ],
         )),
@@ -2997,7 +4424,7 @@ class _DevicePickerSheetState extends State<DevicePickerSheet> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(title, style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: Palette.text)),
-                  Text(sub, style: TextStyle(fontSize: 10, color: Palette.textDim, fontFamily: 'monospace')),
+                  Text(sub, style: TextStyle(fontSize: 10, color: Palette.textDim, fontFamily: AppFonts.mono)),
                 ],
               )),
               if (live)
@@ -3124,13 +4551,13 @@ class _DevicePickerSheetState extends State<DevicePickerSheet> {
                     )),
                   const SizedBox(height: 2),
                   Text(r.device.remoteId.str,
-                    style: TextStyle(fontSize: 11, color: Palette.textDim, fontFamily: 'monospace')),
+                    style: TextStyle(fontSize: 11, color: Palette.textDim, fontFamily: AppFonts.mono)),
                 ],
               )),
               const SizedBox(width: 8),
               Column(children: [
                 Icon(rssiIcon, color: rssiColor, size: 16),
-                Text('$rssi', style: TextStyle(fontSize: 10, color: rssiColor, fontFamily: 'monospace')),
+                Text('$rssi', style: TextStyle(fontSize: 10, color: rssiColor, fontFamily: AppFonts.mono)),
               ]),
             ]),
           ),
@@ -3138,4 +4565,619 @@ class _DevicePickerSheetState extends State<DevicePickerSheet> {
       ),
     );
   }
+}
+
+// ══════════════════════════════════════════════════════════════
+//  BLE Mesh — Method 2  (doc/BLE_App_Integration.md §0, §8)
+// ══════════════════════════════════════════════════════════════
+
+/// Scans for gateways running as ESP-BLE-MESH nodes and keeps a [MeshStore]
+/// of what it hears.
+///
+/// A separate service from [BleService] rather than a mode inside it, because
+/// the two BLE methods share no state at all: Method 2 has no GATT connection,
+/// no characteristics, no station id — only advertisements. The one thing they
+/// do share is the radio, so [start] stops any scan already running.
+class MeshService extends ChangeNotifier {
+  final MeshStore store = MeshStore();
+
+  bool scanning = false;
+  String? error;
+
+  /// Re-read on a timer so staleness ages on screen without waiting for a new
+  /// advertisement to trigger a rebuild.
+  DateTime now = DateTime.now();
+
+  StreamSubscription<List<ScanResult>>? _scanSub;
+  Timer? _tick;
+  bool _disposed = false;
+
+  /// Guards every notify. A scan callback or the 1 Hz tick can land after the
+  /// screen is popped, and ChangeNotifier throws when used post-dispose.
+  void _notify() {
+    if (!_disposed) notifyListeners();
+  }
+
+  Future<bool> _permissions() async {
+    if (await Permission.bluetoothScan.request().isGranted &&
+        await Permission.bluetoothConnect.request().isGranted) {
+      await Permission.locationWhenInUse.request();
+      return true;
+    }
+    return false;
+  }
+
+  Future<void> start() async {
+    error = null;
+
+    if (!await _permissions()) {
+      error = 'Bluetooth permission denied — grant Nearby devices in Settings';
+      _notify();
+      return;
+    }
+    if (await FlutterBluePlus.isSupported == false) {
+      error = 'Bluetooth not supported on this device';
+      _notify();
+      return;
+    }
+    if (await FlutterBluePlus.adapterState.first != BluetoothAdapterState.on) {
+      error = 'Bluetooth is OFF — turn it on and try again';
+      _notify();
+      return;
+    }
+
+    // The device picker may have left a scan running; one radio, one scan.
+    try {
+      await FlutterBluePlus.stopScan();
+    } catch (_) {}
+
+    await _scanSub?.cancel();
+    _scanSub = FlutterBluePlus.scanResults.listen(_onResults);
+
+    try {
+      // No service filter. Mesh beacons do carry 0x1827/0x1828, but which AD
+      // field holds them varies by stack, and an OS-level filter that misses
+      // one reads exactly like an empty deployment. Filtering happens in
+      // MeshBeacon.fromServiceData instead, where a miss is debuggable.
+      //
+      // continuousUpdates keeps rssi and lastSeen flowing; without it Android
+      // reports each node once per scan, so every node would age into "stale"
+      // while sitting on the bench working perfectly.
+      await FlutterBluePlus.startScan(
+        continuousUpdates: true,
+        continuousDivisor: 2,
+        androidScanMode: AndroidScanMode.lowLatency,
+      );
+      scanning = true;
+    } catch (e) {
+      error = 'Scan failed: $e';
+      scanning = false;
+    }
+
+    _tick ??= Timer.periodic(const Duration(seconds: 1), (_) {
+      now = DateTime.now();
+      _notify();
+    });
+    _notify();
+  }
+
+  Future<void> stop() async {
+    try {
+      await FlutterBluePlus.stopScan();
+    } catch (_) {}
+    await _scanSub?.cancel();
+    _scanSub = null;
+    _tick?.cancel();
+    _tick = null;
+    scanning = false;
+    _notify();
+  }
+
+  void _onResults(List<ScanResult> results) {
+    final at = DateTime.now();
+    var changed = false;
+
+    for (final r in results) {
+      final raw = r.advertisementData.serviceData;
+      if (raw.isEmpty) continue;
+
+      final data = <String, List<int>>{
+        for (final e in raw.entries) e.key.toString(): e.value,
+      };
+      final beacon = MeshBeacon.fromServiceData(data);
+      if (beacon == null) continue;
+
+      store.observe(
+        id: r.device.remoteId.str,
+        beacon: beacon,
+        rssi: r.rssi,
+        at: at,
+      );
+      changed = true;
+    }
+
+    if (changed) {
+      now = at;
+      _notify();
+    }
+  }
+
+  /// Feed a decrypted vendor-model status in.
+  ///
+  /// Nothing calls this yet — see [_meshStatusNote] for why. It is the single
+  /// seam a transport plugs into, so adding one touches neither the store, the
+  /// sorting, nor any widget.
+  void ingestStatus(String nodeId, MeshStatus status) {
+    store.applyStatus(nodeId, status);
+    _notify();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _tick?.cancel();
+    _scanSub?.cancel();
+    try {
+      FlutterBluePlus.stopScan();
+    } catch (_) {}
+    super.dispose();
+  }
+}
+
+/// Method-2 monitor: which stations are on the air as mesh nodes, and which of
+/// them have been provisioned.
+class MeshScreen extends StatefulWidget {
+  const MeshScreen({super.key});
+
+  @override
+  State<MeshScreen> createState() => _MeshScreenState();
+}
+
+class _MeshScreenState extends State<MeshScreen> {
+  final _mesh = MeshService();
+
+  @override
+  void initState() {
+    super.initState();
+    _mesh.addListener(_refresh);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _mesh.start());
+  }
+
+  @override
+  void dispose() {
+    _mesh.removeListener(_refresh);
+    _mesh.dispose();
+    super.dispose();
+  }
+
+  void _refresh() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final nodes = _mesh.store.sorted();
+
+    return Scaffold(
+      backgroundColor: Palette.bg,
+      appBar: AppBar(
+        backgroundColor: Palette.card,
+        elevation: 0,
+        iconTheme: IconThemeData(color: Palette.accent),
+        title: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('BLE MESH',
+                style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w900,
+                    color: Palette.accent,
+                    letterSpacing: 1)),
+            Text(_mesh.scanning ? 'Scanning…' : 'Scan stopped',
+                style: TextStyle(fontSize: 11, color: Palette.textDim)),
+          ],
+        ),
+        actions: [
+          IconButton(
+            tooltip: _mesh.scanning ? 'Stop scan' : 'Start scan',
+            icon: Icon(
+                _mesh.scanning
+                    ? Icons.stop_circle_outlined
+                    : Icons.play_circle_outline,
+                color: _mesh.scanning ? Palette.danger : Palette.success),
+            onPressed: () => _mesh.scanning ? _mesh.stop() : _mesh.start(),
+          ),
+        ],
+      ),
+      body: ListView(
+        padding: const EdgeInsets.all(12),
+        children: [
+          if (_mesh.error != null) _meshError(_mesh.error!),
+          _meshSummary(_mesh.store),
+          if (nodes.isEmpty) _meshEmptyHelp(_mesh.scanning),
+          for (final n in nodes) _meshNodeCard(n, _mesh.now),
+          // Keyed on statusCount, NOT faultedCount: a depot where every node
+          // reported in healthy also has zero faults, and telling that
+          // operator their reports are unreadable would be a plain lie.
+          if (nodes.isNotEmpty && _mesh.store.statusCount == 0)
+            _meshStatusNote(),
+        ],
+      ),
+    );
+  }
+}
+
+Widget _meshError(String msg) => Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: Palette.danger.withValues(alpha: 0.12),
+        border: Border.all(color: Palette.danger),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Row(children: [
+        Icon(Icons.error_outline, color: Palette.danger, size: 20),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Text(msg,
+              style: TextStyle(
+                  fontSize: 12,
+                  color: Palette.danger,
+                  fontWeight: FontWeight.w700)),
+        ),
+      ]),
+    );
+
+Widget _meshSummary(MeshStore store) {
+  Widget stat(String label, String value, Color c) => Expanded(
+        child: Column(children: [
+          Text(value,
+              style: TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.w900,
+                  color: c,
+                  fontFamily: AppFonts.mono)),
+          const SizedBox(height: 2),
+          Text(label,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                  fontSize: 9,
+                  color: Palette.textDim,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 0.5)),
+        ]),
+      );
+
+  return _Card(
+    title: const Text('MESH NETWORK'),
+    child: Row(children: [
+      stat('NODES', '${store.length}', Palette.accent),
+      stat('PROVISIONED', '${store.provisionedCount}',
+          store.provisionedCount > 0 ? Palette.success : Palette.textDim),
+      stat('UNPROVISIONED', '${store.unprovisionedCount}',
+          store.unprovisionedCount > 0 ? Palette.warn : Palette.textDim),
+      stat('FAULTS', '${store.faultedCount}',
+          store.faultedCount > 0 ? Palette.danger : Palette.success),
+    ]),
+  );
+}
+
+Widget _meshEmptyHelp(bool scanning) => _Card(
+      title: const Text('NO MESH NODES IN RANGE'),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            scanning
+                ? 'Listening for Mesh Provisioning (0x1827) and Mesh Proxy '
+                    '(0x1828) advertisements. Nothing yet.'
+                : 'Scan is stopped. Tap play in the top bar to listen.',
+            style: TextStyle(fontSize: 12, color: Palette.text, height: 1.5),
+          ),
+          const SizedBox(height: 12),
+          Text('A station appears here only when its firmware was built with',
+              style:
+                  TextStyle(fontSize: 11, color: Palette.textDim, height: 1.5)),
+          const SizedBox(height: 6),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: Palette.dataBg,
+              borderRadius: BorderRadius.circular(6),
+            ),
+            child: Text('CURRENT_BLE_METHOD   BLE_METHOD_MESH',
+                style: TextStyle(
+                    fontSize: 11,
+                    color: Palette.accent,
+                    fontFamily: AppFonts.mono)),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            'in src/Feature_Config.h, and flashed from the PlatformIO / ESP-IDF '
+            'build. The default Arduino build is Method 1, which connects from '
+            'the Dashboard instead.',
+            style: TextStyle(fontSize: 11, color: Palette.textDim, height: 1.5),
+          ),
+        ],
+      ),
+    );
+
+/// Shown once nodes are visible but none is reporting.
+///
+/// Seeing a node and reading its fault report are two different problems: the
+/// beacons are public, the reports are encrypted. Without this card an empty
+/// fault column looks like a clean bill of health for the whole depot, which
+/// is the most expensive way this screen could be misread.
+Widget _meshStatusNote() => _Card(
+      title: const Text('FAULT REPORTS'),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(children: [
+            Icon(Icons.lock_outline, size: 16, color: Palette.warn),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text('Nodes visible — reports not readable',
+                  style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w800,
+                      color: Palette.warn)),
+            ),
+          ]),
+          const SizedBox(height: 8),
+          Text(
+            "Each node publishes a fault report every 2 s, but mesh traffic is "
+            "encrypted with the network's NetKey and AppKey. Provision the "
+            "stations with nRF Mesh first. Reading the reports in this app also "
+            "needs those keys and a mesh crypto client — not built yet.",
+            style: TextStyle(fontSize: 11, color: Palette.textDim, height: 1.5),
+          ),
+        ],
+      ),
+    );
+
+Widget _meshNodeCard(MeshNode n, DateTime now) {
+  final st = n.status;
+  final beaconStale = n.beaconStaleAt(now);
+  final statusStale = n.statusStaleAt(now);
+
+  // No status is deliberately NOT green. An undecodable node is unknown, and
+  // colouring unknown as healthy is the same lie _meshStatusNote() guards.
+  final Color accent = st == null
+      ? (n.isProvisioned ? Palette.textDim : Palette.warn)
+      : _sevColor(st.severity);
+
+  // Parenthesised deliberately: an unbracketed cascade would bind to the whole
+  // conditional and try to sort the const [] in the null branch, which throws.
+  final List<FaultCode> faults =
+      st == null ? const <FaultCode>[] : (st.stationFaults..sort(compareFaults));
+
+  return Opacity(
+    opacity: beaconStale ? 0.55 : 1,
+    child: _Card(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(children: [
+            Container(
+              width: 10,
+              height: 10,
+              decoration: BoxDecoration(color: accent, shape: BoxShape.circle),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(n.label,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w900,
+                      letterSpacing: 0.5)),
+            ),
+            _meshStateChip(n),
+          ]),
+          const SizedBox(height: 8),
+          Row(children: [
+            Icon(Icons.wifi_tethering, size: 13, color: Palette.textDim),
+            const SizedBox(width: 4),
+            Text('${n.rssi} dBm',
+                style: TextStyle(
+                    fontSize: 11,
+                    color: Palette.textDim,
+                    fontFamily: AppFonts.mono)),
+            const SizedBox(width: 12),
+            Icon(Icons.schedule,
+                size: 13, color: beaconStale ? Palette.warn : Palette.textDim),
+            const SizedBox(width: 4),
+            Text('${now.difference(n.seenAt).inSeconds}s ago',
+                style: TextStyle(
+                    fontSize: 11,
+                    color: beaconStale ? Palette.warn : Palette.textDim,
+                    fontFamily: AppFonts.mono)),
+          ]),
+          if (n.deviceUuid != null && n.deviceUuid!.isBssStation) ...[
+            const SizedBox(height: 4),
+            Text(n.deviceUuid!.mac,
+                style: TextStyle(
+                    fontSize: 10,
+                    color: Palette.textDim,
+                    fontFamily: AppFonts.mono)),
+          ],
+          if (st != null) ...[
+            const SizedBox(height: 10),
+            if (!st.isOk) _mainErrorBanner(st.main),
+            if (st.isOk)
+              Row(children: [
+                Icon(Icons.check_circle, size: 15, color: Palette.success),
+                const SizedBox(width: 6),
+                Text('No faults reported',
+                    style: TextStyle(
+                        fontSize: 12,
+                        color: Palette.success,
+                        fontWeight: FontWeight.w700)),
+              ]),
+            if (faults.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [for (final f in faults) _faultChip(f)],
+              ),
+            ],
+            if (statusStale) ...[
+              const SizedBox(height: 8),
+              Text(
+                  'Report is stale — no publish for '
+                  '${now.difference(st.at).inSeconds}s',
+                  style: TextStyle(
+                      fontSize: 10,
+                      color: Palette.warn,
+                      fontWeight: FontWeight.w700)),
+            ],
+          ],
+        ],
+      ),
+    ),
+  );
+}
+
+Widget _meshStateChip(MeshNode n) {
+  final (String label, Color c) = switch (n.kind) {
+    MeshBeaconKind.unprovisioned => ('UNPROVISIONED', Palette.warn),
+    MeshBeaconKind.proxyNetworkId ||
+    MeshBeaconKind.proxyNodeIdentity =>
+      ('PROVISIONED', Palette.success),
+    MeshBeaconKind.unknown => ('MESH NODE', Palette.textDim),
+  };
+
+  return Container(
+    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+    decoration: BoxDecoration(
+      color: c.withValues(alpha: 0.15),
+      border: Border.all(color: c),
+      borderRadius: BorderRadius.circular(20),
+    ),
+    child: Text(label,
+        style: TextStyle(
+            fontSize: 9,
+            color: c,
+            fontWeight: FontWeight.w800,
+            letterSpacing: 0.5)),
+  );
+}
+
+// ══════════════════════════════════════════════════════════════
+//  Fault-fix buttons — spec §3.5
+// ══════════════════════════════════════════════════════════════
+
+/// Remedy buttons for one fault, or nothing at all when the firmware offers
+/// none.
+///
+/// Deliberately silent in the no-remedy case: RS485_DEAD, POD_OFFLINE and
+/// CELL_OV need a person at the cabinet, and a greyed-out "Fix" would imply
+/// the app could do something about them from here.
+Widget _fixButtons(BuildContext context, BleService ble, FaultCode f) {
+  final actions = fixesFor(f, totalPods: ble.totalPods);
+  if (actions.isEmpty) return const SizedBox.shrink();
+
+  final now = DateTime.now();
+  return Padding(
+    padding: const EdgeInsets.only(top: 8),
+    child: Wrap(
+      spacing: 8,
+      runSpacing: 6,
+      children: [for (final a in actions) _fixButton(context, ble, a, now)],
+    ),
+  );
+}
+
+Color _fixColor(FixKind k) {
+  switch (k) {
+    case FixKind.reboot:
+      return Palette.danger;
+    case FixKind.podUnlock:
+      return Palette.warn;
+    case FixKind.stationFix:
+    case FixKind.ack:
+      return Palette.accent;
+  }
+}
+
+Widget _fixButton(
+    BuildContext context, BleService ble, FixAction a, DateTime now) {
+  final left = ble.fixCooldowns.remaining(a.key, now);
+  final cooling = left > 0;
+  final c = _fixColor(a.kind);
+
+  return SizedBox(
+    height: 30,
+    child: OutlinedButton(
+      // Disabled rather than hidden while cooling: a button that vanishes for
+      // five seconds moves everything under it and the operator loses their
+      // place in the list.
+      onPressed: cooling ? null : () => _runFix(context, ble, a),
+      style: OutlinedButton.styleFrom(
+        side: BorderSide(color: cooling ? Palette.border : c),
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        visualDensity: VisualDensity.compact,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
+      ),
+      child: Text(
+        cooling ? '${a.label}  ${left}s' : a.label,
+        style: TextStyle(
+          fontSize: 10,
+          fontWeight: FontWeight.w900,
+          letterSpacing: 0.5,
+          color: cooling ? Palette.textDim : c,
+        ),
+      ),
+    ),
+  );
+}
+
+Future<void> _runFix(BuildContext context, BleService ble, FixAction a) async {
+  if (a.needsConfirm) {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: Palette.card,
+        title: Text(a.label,
+            style: TextStyle(
+                color: _fixColor(a.kind),
+                fontWeight: FontWeight.w900,
+                fontSize: 16,
+                letterSpacing: 1)),
+        content: Text(a.description,
+            style: TextStyle(color: Palette.text, fontSize: 13, height: 1.5)),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text('CANCEL', style: TextStyle(color: Palette.textDim)),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(a.label,
+                style: TextStyle(
+                    color: _fixColor(a.kind), fontWeight: FontWeight.w900)),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+  }
+
+  await ble.sendFix(a);
+  if (!context.mounted) return;
+
+  ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+    backgroundColor: Palette.card,
+    duration: const Duration(seconds: 4),
+    content: Text(
+      // No success claim here. The write only reaches the gateway's command
+      // handler; whether the fault actually clears shows up in the next
+      // Faults notify, which is the thing worth watching.
+      '${a.label} sent — watch the fault clear',
+      style: TextStyle(color: Palette.text, fontSize: 12),
+    ),
+  ));
 }
