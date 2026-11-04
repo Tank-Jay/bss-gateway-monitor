@@ -34,6 +34,28 @@ String? commandVerb(Map<String, dynamic> j) {
   return v is String ? v : null;
 }
 
+/// Most replies echo the verb that was sent. These do not.
+///
+/// `get_params` is answered by a payload stamped `"cmd":"params"`
+/// (BLE_handler.cpp BLE_BuildParamsJson). Anything waiting on the request
+/// verb alone would sit there until it timed out.
+const Map<String, String> _replyVerbAliases = {
+  'get_params': 'params',
+};
+
+/// True when [replyVerb] is the answer to a request sent as [requestVerb].
+///
+/// A reply carrying no verb at all matches nothing. The gateway pushes an
+/// unsolicited `{"type":"version",...}` a few seconds after connect, and
+/// treating a verbless payload as "matches anything" would hand that push to
+/// whichever caller happened to be waiting.
+bool replyMatchesRequest(String? requestVerb, String? replyVerb) {
+  if (requestVerb == null) return true;
+  if (replyVerb == null) return false;
+  if (replyVerb == requestVerb) return true;
+  return replyVerb == _replyVerbAliases[requestVerb];
+}
+
 /// What the op does, so the UI can style and confirm appropriately.
 enum FixKind {
   /// Re-pulses one pod's lock GPIO. Physically moves hardware.

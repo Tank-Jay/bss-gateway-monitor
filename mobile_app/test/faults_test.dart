@@ -329,4 +329,39 @@ void main() {
       expect(s.isStale(t.add(const Duration(seconds: 9))), isTrue);
     });
   });
+
+  group('displayCode is the firmware error name', () {
+    test('a comm-lost pod chips as POD_OFFLINE on every slot', () {
+      // Replaces the old POD-01 numbering, which named the BIT and so read
+      // as a pod number it was not.
+      for (final slot in [1, 2, 3, 6]) {
+        expect(decodePod(0x01, slot).single.displayCode, 'POD_OFFLINE');
+      }
+    });
+
+    test('each pod bit chips as its own name', () {
+      expect(decodePod(0x02, 1).single.displayCode, 'LOCK_FAIL');
+      expect(decodePod(0x04, 1).single.displayCode, 'LOCK_STUCK');
+      expect(decodePod(0x40, 1).single.displayCode, 'OVER_TEMP');
+    });
+
+    test('station faults use their own names too', () {
+      final sta = decodeStation(0x01).single;
+      expect(sta.displayCode, sta.wordCode);
+      expect(sta.displayCode, isNot(startsWith('STA-')));
+    });
+
+    test('code and bit are untouched by the display change', () {
+      // displayCode must stay cosmetic: bit is parsed back out of code, and
+      // wordCode is derived from bit.
+      final f = decodePod(0x01, 4).single;
+      expect(f.code, 'POD-01');
+      expect(f.bit, 0);
+      expect(f.displayCode, f.wordCode);
+    });
+
+    test('the pod number is still carried by withPod beside the chip', () {
+      expect(decodePod(0x01, 2).single.withPod, 'Pod 2 BMS comm lost');
+    });
+  });
 }

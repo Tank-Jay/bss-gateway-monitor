@@ -373,4 +373,36 @@ void main() {
       expect(c.isCooling(b.key, t0), isFalse);
     });
   });
+
+  group('reply matching (regression: get_params timed out)', () {
+    test('get_params is answered by a payload stamped "params"', () {
+      // BLE_handler.cpp BLE_BuildParamsJson sets doc["cmd"]="params", not
+      // "get_params". Matching on the request verb alone never fired, and the
+      // raw command box sat there until it timed out.
+      expect(replyMatchesRequest('get_params', 'params'), isTrue);
+    });
+
+    test('an ordinary verb is matched by its own echo', () {
+      expect(replyMatchesRequest('pod_action', 'pod_action'), isTrue);
+      expect(replyMatchesRequest('reboot', 'reboot'), isTrue);
+    });
+
+    test('a different verb does not match', () {
+      expect(replyMatchesRequest('pod_action', 'params'), isFalse);
+      expect(replyMatchesRequest('get_params', 'pod_action'), isFalse);
+    });
+
+    test('a verbless payload matches nothing', () {
+      // The gateway pushes {"type":"version",...} unprompted a few seconds
+      // after connect. Treating that as "matches anything" would hand it to
+      // whichever caller was waiting.
+      expect(replyMatchesRequest('get_params', null), isFalse);
+      expect(replyMatchesRequest('pod_action', null), isFalse);
+    });
+
+    test('a caller with no verb accepts anything', () {
+      expect(replyMatchesRequest(null, 'params'), isTrue);
+      expect(replyMatchesRequest(null, null), isTrue);
+    });
+  });
 }

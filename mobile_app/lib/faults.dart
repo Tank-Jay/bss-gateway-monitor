@@ -142,6 +142,23 @@ class FaultCode {
 
   bool get isStation => slot == 0;
 
+  /// What to put on the chip in the fault list.
+  ///
+  /// The firmware's own name for the fault - `POD_OFFLINE`, `LOCK_STUCK`,
+  /// `SD_FAULT`. This is the identifier that appears in logs, in server
+  /// messages and in the Fix commands sent back to the gateway, so a chip
+  /// carrying it means the operator reads the same word everywhere instead of
+  /// translating between three labels for one fault.
+  ///
+  /// It replaces the old `POD-01` numbering, which named the fault BIT and so
+  /// read as a pod number that it was not: five pods offline all showed
+  /// POD-01. The pod is still named in [withPod] right beside the chip.
+  ///
+  /// Display only. [code] stays exactly as the firmware numbering says,
+  /// because [bit] is parsed back out of it and [wordCode] is derived from
+  /// that in turn.
+  String get displayCode => wordCode;
+
   /// Bit index this decoded from (0-based), derived from the code number.
   int get bit => int.parse(code.substring(4)) - 1;
 
