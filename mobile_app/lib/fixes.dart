@@ -162,10 +162,14 @@ const Set<String> kUnlockableCodes = {
 /// can release a battery whose lock is simply stuck, with nothing reported.
 /// [fixesFor] raises the same action when LOCK_FAIL or LOCK_STUCK is active.
 ///
-/// Returns null when [slot] is outside what the station reports, so a button is
-/// never offered for a slot the gateway would answer `"status":"error"` on.
-/// Pass `totalPods: 0` before the first summary and the unlock is withheld
-/// rather than guessed.
+/// Returns null when [slot] is outside [totalPods], so a button is never
+/// offered for a slot the caller knows the gateway does not have.
+///
+/// Callers pass the pager's effective count, not the raw `total_pods`. Passing
+/// 0 here still withholds the unlock, but the UI no longer does that before
+/// the first summary: a dead summary stream used to hide the unlock on a
+/// stuck lock, which trapped the battery it was meant to release. An unlock
+/// for a slot the gateway lacks is a recoverable error; a hidden unlock is not.
 ///
 /// The key is deliberately identical to the fault-driven one: one pulse
 /// resolves either, so pressing from the pod page must damp the button on the

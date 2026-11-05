@@ -1578,7 +1578,8 @@ class BleService extends ChangeNotifier {
   bool get _anyCooling {
     final now = DateTime.now();
     for (final c in faults.allActive) {
-      for (final a in fixesFor(c, totalPods: totalPods)) {
+      // Must match what _fixButtons offers, or a cooling button stops ticking.
+      for (final a in fixesFor(c, totalPods: podPageCount)) {
         if (fixCooldowns.isCooling(a.key, now)) return true;
       }
     }
@@ -2028,17 +2029,26 @@ Widget _faultChip(FaultCode f) {
 /// fault at all. Shown on the pod page even when the slot is offline or empty,
 /// because a stuck lock on an empty bay is exactly when this is needed.
 Widget _unlockCard(BuildContext context, BleService ble, int podNum) {
-  final action = unlockActionFor(podNum, totalPods: ble.totalPods);
+  // Gated on podPageCount, not totalPods, and that difference is the whole
+  // point of this card.
+  //
+  // totalPods is 0 until the first pod summary lands. Gating on it withheld
+  // the unlock at exactly the moment it is needed most: a stuck lock with a
+  // customer's battery inside, and a dead summary stream as the reason there
+  // is no telemetry to explain it. The pager already falls back to the
+  // firmware array cap for the same situation, so the pod page would offer
+  // "POD 4 OF 6" while this card said it had never heard of pod 4.
+  //
+  // A slot the gateway does not have answers "status":"error", which surfaces
+  // as a toast. A trapped pack does not surface at all.
+  final action = unlockActionFor(podNum, totalPods: ble.podPageCount);
+  final countKnown = ble.totalPods > 0;
 
   if (action == null) {
-    // Pod beyond what the station reports, or no summary yet. Say which,
-    // rather than showing a button the gateway would reject.
     return _Card(
       title: const Text('LOCK'),
       child: Text(
-        ble.totalPods > 0
-            ? 'Pod $podNum is not one of this station\'s ${ble.totalPods} pods.'
-            : 'Waiting for the pod summary before offering an unlock.',
+        'Pod $podNum is not one of this station\'s ${ble.podPageCount} pods.',
         style: TextStyle(fontSize: 11, color: Palette.textDim, height: 1.5),
       ),
     );
@@ -2056,6 +2066,15 @@ Widget _unlockCard(BuildContext context, BleService ble, int podNum) {
         'reports a fault.',
         style: TextStyle(fontSize: 11, color: Palette.textDim, height: 1.5),
       ),
+      if (!countKnown) ...[
+        const SizedBox(height: 6),
+        Text(
+          'The station has not reported its pod count yet, so this slot is '
+          'assumed. If the gateway does not have it you will get an error, '
+          'and nothing moves.',
+          style: TextStyle(fontSize: 10.5, color: Palette.warn, height: 1.45),
+        ),
+      ],
       const SizedBox(height: 12),
       SizedBox(
         width: double.infinity,
@@ -4982,7 +5001,10 @@ Widget _meshStateChip(MeshNode n) {
 /// CELL_OV need a person at the cabinet, and a greyed-out "Fix" would imply
 /// the app could do something about them from here.
 Widget _fixButtons(BuildContext context, BleService ble, FaultCode f) {
-  final actions = fixesFor(f, totalPods: ble.totalPods);
+  // podPageCount, not totalPods: a LOCK_STUCK can arrive over the Diagnostics
+  // stream while the summary stream is dead, and that is precisely when the
+  // operator needs the UNLOCK button on the fault row. See _unlockCard.
+  final actions = fixesFor(f, totalPods: ble.podPageCount);
   if (actions.isEmpty) return const SizedBox.shrink();
 
   final now = DateTime.now();

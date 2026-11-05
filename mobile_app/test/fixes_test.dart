@@ -405,4 +405,57 @@ void main() {
       expect(replyMatchesRequest(null, null), isTrue);
     });
   });
+
+  // Regression: a customer's battery was trapped behind a stuck lock because
+  // the app hid the UNLOCK button. The pod summary stream was dead, so
+  // totalPods was 0, so unlockActionFor returned null everywhere - on the pod
+  // page and on the LOCK_STUCK fault row alike. The faults stream was healthy
+  // and showing LOCK_STUCK the whole time.
+  //
+  // The function contract below is unchanged and still correct. What changed
+  // is what the UI passes: podPageCount (which falls back to the firmware
+  // array cap) instead of the raw total_pods.
+  group('unlock gating with no pod summary (regression: trapped battery)', () {
+    // Mirrors BleService.podPageCount.
+    int pageCount(int totalPods, {int cap = 6}) =>
+        totalPods > 0 ? totalPods : cap;
+
+    test('a count of 0 still withholds, so the contract is intact', () {
+      expect(unlockActionFor(4, totalPods: 0), isNull);
+    });
+
+    test('the pager fallback offers the unlock the old gate hid', () {
+      expect(unlockActionFor(4, totalPods: pageCount(0)), isNotNull);
+    });
+
+    test('every slot the pager can show can also be unlocked', () {
+      final n = pageCount(0);
+      for (var slot = 1; slot <= n; slot++) {
+        expect(unlockActionFor(slot, totalPods: pageCount(0)), isNotNull,
+            reason: 'pager offers POD $slot OF $n but no unlock for it');
+      }
+    });
+
+    test('a real count still wins over the fallback', () {
+      // Station reports 3. Pod 4 must stay ungated even though the cap is 6.
+      expect(unlockActionFor(4, totalPods: pageCount(3)), isNull);
+      expect(unlockActionFor(3, totalPods: pageCount(3)), isNotNull);
+    });
+
+    test('a LOCK_STUCK fault offers UNLOCK with no summary', () {
+      final f = pod(2, 4); // bit 2 = LOCK_STUCK, slot 4
+      expect(f.wordCode, 'LOCK_STUCK');
+      final actions = fixesFor(f, totalPods: pageCount(0));
+      expect(actions, isNotEmpty,
+          reason: 'LOCK_STUCK with a dead summary stream must still offer a fix');
+      expect(actions.single.kind, FixKind.podUnlock);
+      expect(actions.single.payload, contains('"slot":4'));
+      expect(actions.single.payload, contains('"action":"unlock"'));
+    });
+
+    test('nothing below slot 1 is ever offered', () {
+      expect(unlockActionFor(0, totalPods: pageCount(0)), isNull);
+      expect(unlockActionFor(-1, totalPods: pageCount(0)), isNull);
+    });
+  });
 }
