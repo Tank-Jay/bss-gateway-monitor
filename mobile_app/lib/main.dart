@@ -16,6 +16,8 @@ import 'package:share_plus/share_plus.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:fl_chart/fl_chart.dart';
 import 'faults.dart';
+import 'firmware.dart';
+import 'firmware_screen.dart';
 import 'fixes.dart';
 import 'mesh.dart';
 import 'health.dart';
@@ -31,17 +33,19 @@ import 'test_tab.dart';
 /// This is the ceiling Pod Select accepts — NOT the number of pods that exist,
 /// which is a runtime value the gateway reports as total_pods.
 ///
-/// Six, per the header. Spec 3.3 says to write "1"..."5", but BLE_handler.cpp
-/// validates `podNum < 1 || podNum > BLE_MAX_PODS` and BLE_MAX_PODS is 6, so
-/// the doc is one short and a 6-pod station would have had an unreachable
-/// slot. Following the header.
-const int kBleMaxPods = 6;
+/// Twelve, to match the 12-pod station hardware. The pager falls back to this
+/// before the first summary arrives; once the gateway reports total_pods the
+/// runtime value takes over.
+const int kBleMaxPods = 12;
 
 class BleUuids {
   static final svcInfo     = Guid('e1ec0001-1234-4321-abcd-0123456789ab');
   static final svcPod      = Guid('e1ec0002-1234-4321-abcd-0123456789ab');
   static final svcControl  = Guid('e1ec0003-1234-4321-abcd-0123456789ab');
   static final svcDiag     = Guid('e1ec0004-1234-4321-abcd-0123456789ab');
+  static final svcOta      = Guid('e1ec0005-1234-4321-abcd-0123456789ab');
+  static final charOtaCtrl = Guid('e1ec0501-1234-4321-abcd-0123456789ab');
+  static final charOtaData = Guid('e1ec0502-1234-4321-abcd-0123456789ab');
   static final charStation = Guid('e1ec0101-1234-4321-abcd-0123456789ab');
   static final charSummary = Guid('e1ec0201-1234-4321-abcd-0123456789ab');
   static final charSelect  = Guid('e1ec0202-1234-4321-abcd-0123456789ab');
@@ -722,6 +726,88 @@ class BleService extends ChangeNotifier {
   // a gateway that predates them would strand every station in the field that
   // has not been flashed yet.
   BluetoothCharacteristic? charLocks, charHealth;
+  // Firmware update (e1ec0005). Optional: older gateways do not have it.
+  BluetoothCharacteristic? charOtaCtrl, charOtaData;
+  bool get otaSupported => charOtaCtrl != null && charOtaData != null;
+
+  /// True while firmware is being sent. Polling pauses so it does not compete
+  /// with the upload for the link.
+  bool otaBusy = false;
+
+  Future<StationFirmware?> readFirmwareInfo() async {
+    final c = charOtaCtrl;
+    if (c == null) return null;
+    try {
+      final j = json.decode(utf8.decode(await c.read()));
+      return StationFirmware.fromJson((j as Map).cast<String, dynamic>());
+    } catch (e) {
+      log(LogType.err, 'Firmware info: $e');
+      return null;
+    }
+  }
+
+  /// Send [pkg] to the station. See [FirmwareUploader.run] for the result.
+  Future<bool> uploadFirmware(
+    FirmwarePackage pkg, {
+    required void Function(FirmwareUploader) onStart,
+    required void Function(UploadPhase, int) onProgress,
+  }) async {
+    final d = device, ctrl = charOtaCtrl, data = charOtaData;
+    if (d == null || ctrl == null || data == null) {
+      throw const FirmwareException('Not connected to a station');
+    }
+    final events = StreamController<Map<String, dynamic>>();
+    final notifySub = ctrl.onValueReceived.listen((v) {
+      try {
+        events.add((json.decode(utf8.decode(v)) as Map).cast<String, dynamic>());
+      } catch (e) {
+        log(LogType.err, 'Firmware reply: $e');
+      }
+    });
+    final linkSub = d.connectionState.listen((s) {
+      if (s == BluetoothConnectionState.disconnected && !events.isClosed) {
+        events.close();
+      }
+    });
+    otaBusy = true;
+    log(LogType.tx, 'FIRMWARE ${pkg.id} (${pkg.image.length}B)');
+    try {
+      await ctrl.setNotifyValue(true);
+      if (Platform.isAndroid) {
+        try {
+          await d.requestConnectionPriority(
+              connectionPriorityRequest: ConnectionPriority.high);
+        } catch (_) {
+          // Slower, not broken.
+        }
+      }
+      final up = FirmwareUploader(
+        package: pkg,
+        // Long write: the header does not fit a small MTU.
+        sendControl: (v) => ctrl.write(v, allowLongWrite: true),
+        sendData: (v) => data.write(v, withoutResponse: true),
+        events: events.stream,
+        // 512 is the BLE limit for one attribute value.
+        maxWrite: (d.mtuNow - 3).clamp(0, 512).toInt(),
+        onProgress: onProgress,
+      );
+      onStart(up);
+      final confirmed = await up.run();
+      log(LogType.rx, 'FIRMWARE sent, confirmed=$confirmed');
+      return confirmed;
+    } on FirmwareException catch (e) {
+      log(LogType.err, 'FIRMWARE: $e');
+      rethrow;
+    } catch (e) {
+      log(LogType.err, 'FIRMWARE: $e');
+      throw const FirmwareException('Bluetooth connection lost');
+    } finally {
+      otaBusy = false;
+      await notifySub.cancel();
+      await linkSub.cancel();
+      if (!events.isClosed) unawaited(events.close());
+    }
+  }
 
   ConnectionState state = ConnectionState.disconnected;
   String? deviceName;
@@ -730,6 +816,16 @@ class BleService extends ChangeNotifier {
   /// When the last Pod Summary frame arrived, notify or read. Drives the
   /// LIVE badge — a blinking LIVE over a frozen card is worse than none.
   DateTime? lastSummaryAt;
+
+  /// When pod telemetry last arrived, from whichever channel carried it:
+  /// the retired 1 Hz Pod Summary, a Pod Detail read, or the Detail walk.
+  ///
+  /// Separate from lastSummaryAt on purpose. lastSummaryAt means "the whole
+  /// cabinet was refreshed", which the dashboard needs; this means "the
+  /// numbers on screen came from somewhere recently", which is what the
+  /// staleness banner is actually claiming. Conflating them made a single-pod
+  /// read assert that all twelve bays were live.
+  DateTime? lastPodDataAt;
   int selectedPod = 1;
 
   Map<String, dynamic>? stationInfo;
@@ -823,7 +919,7 @@ class BleService extends ChangeNotifier {
     _rssiTimer?.cancel();
     _rssiTimer = Timer.periodic(const Duration(seconds: 2), (_) async {
       final d = device;
-      if (d == null) return;
+      if (d == null || otaBusy) return;
       try {
         link.markRssi(await d.readRssi());
       } catch (_) {
@@ -1049,14 +1145,25 @@ class BleService extends ChangeNotifier {
             if (c.uuid == BleUuids.charFaults) charFaults = c;
             else if (c.uuid == BleUuids.charHealth) charHealth = c;
           }
+        } else if (s.uuid == BleUuids.svcOta) {
+          for (final c in s.characteristics) {
+            if (c.uuid == BleUuids.charOtaCtrl) charOtaCtrl = c;
+            else if (c.uuid == BleUuids.charOtaData) charOtaData = c;
+          }
         }
       }
 
-      if (charStation == null || charSummary == null || charSelect == null ||
+      // Pod Summary (e1ec0201) is NOT in this list any more. The firmware
+      // removed the characteristic - at 12 pods its payload reached 1083 B
+      // against a 514 B notify limit, so it could never be delivered - and
+      // requiring it here made the app disconnect from every current gateway
+      // the moment service discovery finished. That showed up in the station
+      // log as `reason=531`, HCI 0x13, "remote user terminated": the station
+      // was fine and the phone was hanging up on it.
+      if (charStation == null || charSelect == null ||
           charDetail == null || charCommand == null || charResponse == null) {
         log(LogType.err, 'Missing characteristics: ${[
           if (charStation == null) 'station',
-          if (charSummary == null) 'summary',
           if (charSelect == null) 'select',
           if (charDetail == null) 'detail',
           if (charCommand == null) 'command',
@@ -1066,33 +1173,41 @@ class BleService extends ChangeNotifier {
         return;
       }
 
-      log(LogType.info, 'All 6 characteristics found');
+      log(LogType.info, 'All 5 required characteristics found'
+          '${charSummary == null ? "" : " (+ legacy pod list channel)"}');
 
-      // Subscribe to Pod Summary notify (1-second auto-update)
-      await charSummary!.setNotifyValue(true);
-      _summarySub = charSummary!.lastValueStream.listen((val) {
-        if (val.isEmpty) return;
+      // Only an older gateway still offers it. Keep using it where it exists,
+      // because one 1 Hz notify beats a dozen round trips.
+      if (charSummary != null) {
+        await charSummary!.setNotifyValue(true);
+        _summarySub = charSummary!.lastValueStream.listen((val) {
+          if (val.isEmpty) return;
+          try {
+            final txt = utf8.decode(val);
+            podSummary = json.decode(txt) as Map<String, dynamic>;
+            readCount++;
+            _recordSample(podSummary);
+            link.mark(LinkChannel.summary);
+            lastSummaryAt = DateTime.now();
+            lastPodDataAt = lastSummaryAt;
+            log(LogType.rx, 'SUMMARY (${txt.length}B)');
+            notifyListeners();
+          } catch (e) { log(LogType.err, 'Summary parse: $e'); }
+        });
+
+        // Prime the card from a READ. e1ec0201 is READ + NOTIFY, and until now
+        // the app only ever subscribed: if the CCCD write was rejected, or the
+        // MTU stayed at 23 so every notify truncated and json.decode threw, the
+        // card sat on "waiting" forever with nothing the operator could tap.
+        // The listener above picks this response up via lastValueStream.
         try {
-          final txt = utf8.decode(val);
-          podSummary = json.decode(txt) as Map<String, dynamic>;
-          readCount++;
-          _recordSample(podSummary);
-          link.mark(LinkChannel.summary);
-          lastSummaryAt = DateTime.now();
-          log(LogType.rx, 'SUMMARY (${txt.length}B)');
-          notifyListeners();
-        } catch (e) { log(LogType.err, 'Summary parse: $e'); }
-      });
-
-      // Prime the card from a READ. e1ec0201 is READ + NOTIFY, and until now
-      // the app only ever subscribed: if the CCCD write was rejected, or the
-      // MTU stayed at 23 so every notify truncated and json.decode threw, the
-      // card sat on "waiting" forever with nothing the operator could tap.
-      // The listener above picks this response up via lastValueStream.
-      try {
-        await charSummary!.read();
-      } catch (e) {
-        log(LogType.err, 'Summary prime: $e');
+          await charSummary!.read();
+        } catch (e) {
+          log(LogType.err, 'Summary prime: $e');
+        }
+      } else {
+        log(LogType.info,
+            'Pod telemetry via Pod Select + Pod Detail');
       }
 
       // Subscribe to Response notify
@@ -1286,6 +1401,17 @@ class BleService extends ChangeNotifier {
       // Auto-read station info
       Future.delayed(const Duration(milliseconds: 500), () => readStationInfo());
 
+      // With Pod Summary retired nothing fills the pod cards on its own, so
+      // do one walk of Pod Detail after the snapshot has landed. Delayed past
+      // the station-info read so the two do not contend for the link, and
+      // fire-and-forget because an empty pod list must not fail a connection
+      // that is otherwise healthy.
+      if (charSummary == null) {
+        Future.delayed(const Duration(milliseconds: 1200), () {
+          if (state == ConnectionState.connected) readPodSummary();
+        });
+      }
+
     } catch (e) {
       log(LogType.err, 'Connect failed: $e');
       // Release the link. The gateway only re-advertises after a real
@@ -1353,6 +1479,7 @@ class BleService extends ChangeNotifier {
     device = null;
     charStation = charSummary = charSelect = charDetail = charCommand = charResponse = null;
     charFaults = charLocks = charHealth = null;
+    charOtaCtrl = charOtaData = null;
     locks = null;
     health = null;
     deviceName = null;
@@ -1403,7 +1530,14 @@ class BleService extends ChangeNotifier {
     final t = (podSummary?['total_pods'] as num?)?.toInt();
     if (t != null && t > 0) return t;
     final list = podSummary?['pods'];
-    return list is List ? list.length : 0;
+    if (list is List && list.isNotEmpty) return list.length;
+    // Pod Locks carries the same cabinet size and, with Pod Summary retired,
+    // it is the one that arrives FIRST - in the connect snapshot, before
+    // anything has walked Pod Detail. Without this the pager would fall back
+    // to the firmware array cap on every fresh connection.
+    final fromLocks = locks?.totalPods;
+    if (fromLocks != null && fromLocks > 0) return fromLocks;
+    return 0;
   }
 
   /// Pods the pod pager should offer.
@@ -1413,6 +1547,23 @@ class BleService extends ChangeNotifier {
   /// array cap only before the first summary arrives, so the pager is never
   /// empty on a fresh connection.
   int get podPageCount => totalPods > 0 ? totalPods : kBleMaxPods;
+
+  /// This bay's row from the latest Pod Summary, or null if the station did
+  /// not report one.
+  ///
+  /// Matched on the row's own `pod` field, never on list position: the summary
+  /// array is clamped by a different firmware constant than the faults array,
+  /// so index N is not reliably pod N+1.
+  Map<String, dynamic>? podSummaryFor(int pod) {
+    final list = podSummary?['pods'];
+    if (list is! List) return null;
+    for (final raw in list) {
+      if (raw is Map && (raw['pod'] as num?)?.toInt() == pod) {
+        return raw.cast<String, dynamic>();
+      }
+    }
+    return null;
+  }
 
   /// Read the local station's fault payload on demand.
   /// A read returns only the local gateway, so this is an upsert of that one
@@ -1470,8 +1621,82 @@ class BleService extends ChangeNotifier {
   /// Relying on the notify alone left no way back from a failed
   /// subscription, which is the likeliest cause of a permanently empty
   /// dashboard.
+  /// Rebuilds the pod list one pod at a time over Pod Select + Pod Detail.
+  ///
+  /// Pod Summary used to deliver all of this in a single 1 Hz notify, but the
+  /// firmware retired the characteristic: at 12 pods its payload reached
+  /// 1083 B against a 514 B notify limit, so it was never actually delivered.
+  /// Walking Detail costs one write + one read per pod - roughly a second at
+  /// 12 pods - which is why this runs on demand and once after connect,
+  /// never on a timer.
+  ///
+  /// Leaves `selectedPod` and `podDetail` alone. Pod Select is a shared
+  /// characteristic, so the walk re-writes the user's own selection at the
+  /// end; without that, refreshing the dashboard would silently repoint the
+  /// Pod tab at pod 12.
+  Future<void> _rebuildSummaryFromDetail() async {
+    if (charSelect == null || charDetail == null || otaBusy) return;
+
+    final n = podPageCount;
+    final rows = <Map<String, dynamic>>[];
+    log(LogType.tx, 'READ Pod Detail x$n');
+
+    for (var pod = 1; pod <= n; pod++) {
+      try {
+        await charSelect!.write(utf8.encode('$pod'), withoutResponse: false);
+        final val = await charDetail!.read();
+        final decoded = json.decode(utf8.decode(val));
+        if (decoded is! Map) continue;
+
+        // The firmware answers a slot the cabinet does not have with
+        // {"error": "pod not connected"}. Skipping it leaves the pod out of
+        // the list entirely, which is honest: absent means unknown, and a row
+        // of zeros would read as a pod that is present and flat.
+        if (decoded['error'] != null) continue;
+
+        num? field(String k) => decoded[k] as num?;
+        rows.add(<String, dynamic>{
+          'pod':   (field('pod') ?? pod).toInt(),
+          // Pod Detail's names differ from the retired summary's; map them
+          // here so every widget downstream keeps its existing keys.
+          'v':     field('pack_v')   ?? 0,
+          'i':     field('pack_i')   ?? 0,
+          'soc':   field('soc')      ?? 0,
+          'soh':   field('soh')      ?? 0,
+          'temp':  field('pod_temp') ?? 0,
+          'relay': field('relay')    ?? 0,
+        });
+      } catch (e) {
+        log(LogType.err, 'Detail pod $pod: $e');
+      }
+    }
+
+    // total_pods is the CABINET size, not how many answered. Taking rows.length
+    // would shrink the pager every time a pod went offline.
+    podSummary = <String, dynamic>{
+      'total_pods': locks?.totalPods ?? n,
+      'pods': rows,
+    };
+    readCount++;
+    lastSummaryAt = DateTime.now();
+    lastPodDataAt = lastSummaryAt;
+    _recordSample(podSummary);
+    link.mark(LinkChannel.summary);
+    log(LogType.rx, 'SUMMARY built from ${rows.length}/$n pod detail reads');
+    notifyListeners();
+
+    // Hand Pod Select back to whatever the user had chosen.
+    try {
+      await charSelect!.write(utf8.encode('$selectedPod'),
+          withoutResponse: false);
+    } catch (_) {}
+  }
+
   Future<void> readPodSummary() async {
-    if (charSummary == null) return;
+    if (charSummary == null) {
+      await _rebuildSummaryFromDetail();
+      return;
+    }
     // lastValueStream replays read responses, so when the subscription is
     // live the listener has already decoded this frame; decoding it here too
     // would double-count readCount and log every frame twice.
@@ -1484,7 +1709,7 @@ class BleService extends ChangeNotifier {
       return;
     }
     try {
-      log(LogType.tx, 'READ Pod Summary');
+      log(LogType.tx, 'READ pod list (legacy channel)');
       final val = await charSummary!.read();
       final txt = utf8.decode(val);
       podSummary = json.decode(txt) as Map<String, dynamic>;
@@ -1498,10 +1723,20 @@ class BleService extends ChangeNotifier {
     }
   }
 
-  Future<void> readPodDetail() async {
-    // A failed read must not leave the previous pod's numbers on screen.
-    podDetail = null;
-    notifyListeners();
+  /// [preserveWhileLoading] keeps the current numbers on screen instead of
+  /// blanking them first. Pass it for a REFRESH of the pod already shown - the
+  /// 2 s poll on the pod page does - so the card does not flash empty between
+  /// the request and the reply. Leave it false when CHANGING pod, where the
+  /// old pod's numbers under a new pod's heading would be a genuine lie.
+  Future<void> readPodDetail({bool preserveWhileLoading = false}) async {
+    if (otaBusy) return;
+    // A failed read must not leave the previous POD's numbers on screen.
+    // A failed refresh of the same pod may: the staleness banner is what
+    // tells the operator those numbers have stopped moving.
+    if (!preserveWhileLoading) {
+      podDetail = null;
+      notifyListeners();
+    }
     if (charSelect != null) {
       try { await charSelect!.write(utf8.encode('$selectedPod'), withoutResponse: false); } catch (_) {}
     }
@@ -1519,6 +1754,11 @@ class BleService extends ChangeNotifier {
       if (err != null) {
         log(LogType.err, 'DETAIL pod $selectedPod: $err');
       } else {
+        // Only real data counts as freshness. An {"error": "pod not
+        // connected"} answer proves the LINK is alive but says nothing about
+        // the numbers, and stamping it would turn a permanently empty bay
+        // into a permanently "live" one.
+        lastPodDataAt = DateTime.now();
         log(LogType.rx, 'DETAIL (${txt.length}B)');
       }
       notifyListeners();
@@ -1976,7 +2216,6 @@ class _DataItem extends StatelessWidget {
 }
 
 Color _socColor(num s) => s >= 60 ? Palette.soc : s >= 30 ? Palette.warn : Palette.danger;
-Color _tempColor(num t) => t <= 45 ? Palette.soc : t <= 55 ? Palette.warn : Palette.danger;
 Color _cellColor(num mv) => (mv >= 3200 && mv <= 3650) ? Palette.soc : (mv >= 3000 && mv <= 3800) ? Palette.warn : Palette.danger;
 
 /// Fault severity → colour. sev is the firmware's 2/1/0 (CRITICAL/WARNING/INFO).
@@ -1988,6 +2227,59 @@ String _sevLabel(int sev) => sev >= 2 ? 'CRITICAL' : sev == 1 ? 'WARNING' : 'INF
 IconData _sevIcon(int sev) => sev >= 2
     ? Icons.error_outline
     : sev == 1 ? Icons.warning_amber_rounded : Icons.info_outline;
+
+// ══════════════════════════════════════════════════════════════
+//  Bay state — drives the station grid on the Pods tab
+// ══════════════════════════════════════════════════════════════
+//
+// The kiosk screen in the cabinet shows three states, because a customer only
+// needs to know whether a pack can be taken. This grid keeps offline, faulted
+// and unreported apart instead of collapsing them into one "empty", because it
+// has to agree with the Diagnostics tab — where those are three different
+// problems with three different answers.
+enum PodState { ready, charging, fault, offline, notFitted, noData }
+
+PodState podStateFor(BleService ble, int pod) {
+  // Before the first summary lands the station has not said how many bays it
+  // has, and isFitted() answers false for every one of them. Reporting EMPTY
+  // there would describe an empty cabinet, when the truth is only that nothing
+  // has been heard from this station yet.
+  if (ble.totalPods == 0) return PodState.noData;
+  if (!ble.isFitted(pod)) return PodState.notFitted;
+
+  final pf = ble.faults.primary?.podFor(pod);
+  if (pf != null && pf.hasFault) return PodState.fault;
+  if (pf != null && !pf.online) return PodState.offline;
+
+  final s = ble.podSummaryFor(pod);
+  if (s == null) return PodState.noData;
+
+  // The cabinet only ever charges a pack — it has no path to discharge one —
+  // so meaningful current in either direction means this bay is charging,
+  // whichever sign convention the BMS reports it with.
+  final i = (s['i'] as num?)?.toDouble() ?? 0;
+  return i.abs() >= 0.5 ? PodState.charging : PodState.ready;
+}
+
+/// Grid colour for a bay. [sev] matters only for [PodState.fault], so a
+/// WARNING bay reads amber instead of the same red as a CRITICAL one.
+Color podStateColor(PodState s, {int? sev}) => switch (s) {
+      PodState.ready => Palette.success,
+      PodState.charging => Palette.volt,
+      PodState.fault => _sevColor(sev ?? 2),
+      PodState.offline => Palette.danger,
+      PodState.notFitted => Palette.textDim,
+      PodState.noData => Palette.textDim,
+    };
+
+String podStateLabel(PodState s) => switch (s) {
+      PodState.ready => 'READY',
+      PodState.charging => 'CHARGING',
+      PodState.fault => 'FAULT',
+      PodState.offline => 'OFFLINE',
+      PodState.notFitted => 'EMPTY',
+      PodState.noData => 'NO DATA',
+    };
 
 /// One decoded fault rendered as a compact chip.
 Widget _faultChip(FaultCode f) {
@@ -2037,7 +2329,7 @@ Widget _unlockCard(BuildContext context, BleService ble, int podNum) {
   // customer's battery inside, and a dead summary stream as the reason there
   // is no telemetry to explain it. The pager already falls back to the
   // firmware array cap for the same situation, so the pod page would offer
-  // "POD 4 OF 6" while this card said it had never heard of pod 4.
+  // "POD 4 OF 12" while this card said it had never heard of pod 4.
   //
   // A slot the gateway does not have answers "status":"error", which surfaces
   // as a toast. A trapped pack does not surface at all.
@@ -2082,7 +2374,7 @@ Widget _unlockCard(BuildContext context, BleService ble, int podNum) {
         child: OutlinedButton.icon(
           onPressed: (cooling || !connected)
               ? null
-              : () => _runFix(context, ble, action),
+              : () => _runFix(context, ble, action, faultDriven: false),
           icon: Icon(Icons.lock_open,
             size: 18, color: cooling || !connected ? Palette.textDim : Palette.warn),
           label: Text(
@@ -2173,88 +2465,14 @@ Widget _healthChips(Map<String, dynamic> s) {
   );
 }
 
-/// Says plainly when the numbers below have stopped arriving.
-///
-/// The app used to hold the last reading on screen forever. A 30 minute CAN
-/// capture we looked at had the BMS go silent 16 seconds in, and every value
-/// still looked perfectly valid - nothing anywhere said the stream had died.
-/// A stale number presented as live is worse than no number.
-///
-/// Rebuilds itself on a 1 s tick, because staleness is a function of elapsed
-/// time and nothing else fires an event when data simply stops.
-class StaleBanner extends StatefulWidget {
-  final BleService ble;
-  const StaleBanner({super.key, required this.ble});
+/* The StaleBanner widget was removed. It keyed off the Pod Summary
+   timestamp, and Pod Summary is retired, so it sat permanently red over
+   numbers that the 2 s Pod Detail poll was in fact keeping current.
 
-  @override
-  State<StaleBanner> createState() => _StaleBannerState();
-}
-
-class _StaleBannerState extends State<StaleBanner> {
-  Timer? _tick;
-
-  @override
-  void initState() {
-    super.initState();
-    _tick = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted) setState(() {});
-    });
-  }
-
-  @override
-  void dispose() {
-    _tick?.cancel();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final ble = widget.ble;
-    if (ble.state != ConnectionState.connected) return const SizedBox.shrink();
-
-    final last = ble.lastSummaryAt;
-    final fresh = LinkMonitor.freshnessOf(last);
-    if (fresh == Freshness.live) return const SizedBox.shrink();
-
-    final secs = last == null ? null : DateTime.now().difference(last).inSeconds;
-    final dead = fresh == Freshness.dead || fresh == Freshness.none;
-    final c = dead ? Palette.danger : Palette.warn;
-
-    return Container(
-      width: double.infinity,
-      margin: const EdgeInsets.only(bottom: 10),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      decoration: BoxDecoration(
-        color: c.withValues(alpha: 0.15),
-        border: Border.all(color: c, width: 1.2),
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Row(children: [
-        Icon(dead ? Icons.cloud_off : Icons.schedule, size: 18, color: c),
-        const SizedBox(width: 10),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(dead ? 'NO DATA' : 'DATA STALE',
-                  style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w900,
-                      color: c,
-                      fontFamily: AppFonts.mono)),
-              Text(
-                secs == null
-                    ? 'No telemetry has arrived on this link.'
-                    : 'Last update ${secs}s ago. Values below are not live.',
-                style: TextStyle(fontSize: 11, color: Palette.text),
-              ),
-            ],
-          ),
-        ),
-      ]),
-    );
-  }
-}
+   What it protected against is real and is now UNGUARDED: if telemetry
+   stops arriving, the last values stay on screen looking live. The poll
+   in _PodDetailTabState is what keeps them honest - if that is ever
+   removed or throttled, put a staleness indicator back first. */
 
 Widget _mainErrorBanner(MainFault m, {VoidCallback? onTap}) {
   final c = _sevColor(m.sev);
@@ -2309,8 +2527,6 @@ class DashboardTab extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final s = ble.stationInfo;
-    final p = ble.podSummary;
-    final station = ble.faults.primary;
     // Spec §6: with several sids reporting, the top-level banner takes the
     // highest severity across all of them — not whichever station happened to
     // notify first. worstMain already ignores stations reporting OK.
@@ -2340,7 +2556,6 @@ class DashboardTab extends StatelessWidget {
             ),
           // Freshness first: a fault banner means nothing if the data behind
           // it stopped arriving ten minutes ago.
-          StaleBanner(ble: ble),
           // MAIN ERROR banner — the one fault to act on first.
           if (worst != null) _mainErrorBanner(worst, onTap: onOpenDiagnostics),
           // Link health straight off Station Info. These three drive most
@@ -2381,31 +2596,14 @@ class DashboardTab extends StatelessWidget {
               ),
             ]),
           ),
-          _Card(
-            title: Row(children: [
-              const Text('POD SUMMARY'),
-              const SizedBox(width: 8),
-              // Gated on a real frame, the way the faults card already is.
-              if (ble.lastSummaryAt != null &&
-                  DateTime.now().difference(ble.lastSummaryAt!) < kFaultStale)
-                const _LiveDot()
-              else
-                Text('STALE',
-                  style: TextStyle(
-                    fontSize: 10, color: Palette.warn, fontWeight: FontWeight.w700)),
-            ]),
-            action: _refreshBtn(() => ble.readPodSummary(), label: 'LIVE'),
-            child: p == null ? _noData(hint: 'Waiting for auto-notify...') : Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 8),
-                  child: Text('Total Pods: ${p['total_pods'] ?? 0}', style: TextStyle(fontSize: 11, color: Palette.textDim, fontFamily: AppFonts.mono)),
-                ),
-                if (p['pods'] is List) ...(p['pods'] as List).map((pod) => _podSummaryCard(pod as Map<String, dynamic>, station)).toList(),
-              ],
-            ),
-          ),
+          // The POD SUMMARY card was removed from the Dashboard. The BLE
+          // characteristic it was named after no longer exists, so the
+          // heading promised a feed the station does not send.
+          //
+          // The per-pod DATA behind it is still gathered and still used - by
+          // the ALL BAYS grid on the Pods tab, which shows every bay, and by
+          // the JSON/CSV exporter. Only this duplicate list on the Dashboard
+          // is gone; nothing that read podSummary was touched.
           const SizedBox(height: 8),
           Row(children: [
             Expanded(child: OutlinedButton.icon(
@@ -2436,82 +2634,9 @@ class DashboardTab extends StatelessWidget {
     );
   }
 
-  Widget _podSummaryCard(Map<String, dynamic> pod, StationFaults? station) {
-    final soc = (pod['soc'] as num?) ?? 0;
-    final podNum = (pod['pod'] as num?)?.toInt() ?? 0;
-
-    // Faults are keyed by their own `p` field, never by list position: the
-    // summary array and the faults array are clamped by different firmware
-    // constants (BLE_MAX_PODS=5 vs NUMBER_OF_SLAVE=2) so their lengths can
-    // legitimately differ. A missing entry means UNKNOWN, not healthy.
-    final pf = station?.podFor(podNum);
-    final offline = pf != null && !pf.online;
-    final sev = pf?.worstSev;
-
-    return Opacity(
-      // Greyed rather than hidden — an offline pod is information, not absence.
-      opacity: offline ? 0.55 : 1.0,
-      child: Container(
-      margin: const EdgeInsets.only(bottom: 8),
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: Palette.dataBg,
-        border: Border.all(
-          color: sev != null ? _sevColor(sev).withValues(alpha: 0.7) : Palette.border,
-          width: sev != null ? 1.4 : 1,
-        ),
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Column(children: [
-        Row(children: [
-          Text('POD ${pod['pod']}',
-            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w900, color: Palette.accent, letterSpacing: 1)),
-          if (sev != null) ...[
-            const SizedBox(width: 7),
-            Container(
-              width: 9, height: 9,
-              decoration: BoxDecoration(color: _sevColor(sev), shape: BoxShape.circle),
-            ),
-          ],
-          if (offline) ...[
-            const SizedBox(width: 7),
-            Text('OFFLINE',
-              style: TextStyle(fontSize: 9, fontWeight: FontWeight.w900, color: Palette.danger, letterSpacing: 1)),
-          ],
-          const Spacer(),
-          Text('Relay: ${pod['relay'] ?? '--'}',
-            style: TextStyle(fontSize: 10, color: Palette.textDim, fontFamily: AppFonts.mono)),
-        ]),
-        if (pf != null && pf.hasFault) ...[
-          const SizedBox(height: 7),
-          Align(
-            alignment: Alignment.centerLeft,
-            child: Wrap(spacing: 5, runSpacing: 5,
-              children: pf.decoded.map(_faultChip).toList()),
-          ),
-        ],
-        const SizedBox(height: 8),
-        Row(children: [
-          _statCol('Voltage', '${(pod['v'] as num?)?.toStringAsFixed(2) ?? '--'}V', Palette.volt),
-          _statCol('Current', '${(pod['i'] as num?)?.toStringAsFixed(2) ?? '--'}A', Palette.curr),
-          _statCol('Temp', '${(pod['temp'] as num?)?.toStringAsFixed(1) ?? '--'}°', _tempColor(pod['temp'] as num? ?? 0)),
-        ]),
-        const SizedBox(height: 6),
-        Row(children: [
-          _statCol('SOC', '$soc%', _socColor(soc)),
-          _statCol('SOH', '${pod['soh'] ?? '--'}%', Palette.soh),
-          const Expanded(child: SizedBox()),
-        ]),
-      ]),
-      ),
-    );
-  }
-
-  Widget _statCol(String label, String val, Color color) => Expanded(child: Column(children: [
-    Text(label.toUpperCase(), style: TextStyle(fontSize: 9, color: Palette.textDim, fontWeight: FontWeight.w700)),
-    const SizedBox(height: 2),
-    Text(val, style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: color, fontFamily: AppFonts.mono)),
-  ]));
+  /* _podSummaryCard was removed with the Dashboard's POD SUMMARY card: it
+     rendered one row of that list and had no other caller. The per-pod cards
+     on the Pods tab are built by _buildGrid and are unaffected. */
 
   Widget _refreshBtn(VoidCallback onTap, {String label = 'READ'}) => GestureDetector(
     onTap: onTap,
@@ -2658,7 +2783,7 @@ class DiagnosticsTab extends StatelessWidget {
     // ── Cabinet sensors ──
     // Each probe appears only when fitted. An absent field means "no sensor",
     // never zero, so an unfitted probe says so in words instead of showing 0.
-    if (h.sensorFlags != null) {
+    if (h.sensorBlockPresent) {
       rows.add(const SizedBox(height: 14));
       rows.add(_subTitle('CABINET'));
       if (!h.hasAnySensor) {
@@ -3002,13 +3127,58 @@ class PodDetailTab extends StatefulWidget {
 }
 
 class _PodDetailTabState extends State<PodDetailTab> {
-  late final PageController _pageCtrl = PageController(initialPage: widget.ble.selectedPod - 1);
+  /// Null while the station grid is showing, and a live controller once a bay
+  /// has been tapped. Which of the two it is *is* the screen's mode, so there
+  /// is no second flag that can fall out of step with it.
+  PageController? _pageCtrl;
   int _lastSelected = 0;
+
+  /// Re-reads the open pod on a timer.
+  ///
+  /// Pod Summary used to push all twelve pods once a second and keep the whole
+  /// screen live. It is gone, and re-walking twelve pods that often would mean
+  /// twelve round trips a second. Re-reading only the pod being LOOKED AT is
+  /// one round trip, and the pod being looked at is the only one whose numbers
+  /// are on screen.
+  ///
+  /// 2 s is chosen against LinkMonitor.staleWarn (5 s): slow enough to leave
+  /// the link mostly idle, fast enough that two misses in a row still do not
+  /// trip the banner.
+  Timer? _podPoll;
+
+  @override
+  void initState() {
+    super.initState();
+    _podPoll = Timer.periodic(const Duration(seconds: 2), (_) {
+      // Only while a pod page is actually open. On the grid there is no
+      // single selected pod worth polling, and off this tab nothing is shown.
+      if (!mounted || _pageCtrl == null) return;
+      if (widget.ble.state != ConnectionState.connected) return;
+      widget.ble.readPodDetail(preserveWhileLoading: true);
+    });
+  }
 
   @override
   void dispose() {
-    _pageCtrl.dispose();
+    _podPoll?.cancel();
+    _pageCtrl?.dispose();
     super.dispose();
+  }
+
+  void _openPod(int pod) {
+    widget.ble.selectPod(pod);
+    widget.ble.readPodDetail();
+    setState(() {
+      _lastSelected = pod;
+      _pageCtrl = PageController(initialPage: pod - 1);
+    });
+  }
+
+  void _showGrid() {
+    setState(() {
+      _pageCtrl?.dispose();
+      _pageCtrl = null;
+    });
   }
 
   void _onPageChanged(int idx) {
@@ -3021,6 +3191,9 @@ class _PodDetailTabState extends State<PodDetailTab> {
 
   @override
   Widget build(BuildContext context) {
+    final ctrl = _pageCtrl;
+    if (ctrl == null) return _buildGrid();
+
     final ble = widget.ble;
     final d = ble.podDetail;
 
@@ -3028,8 +3201,8 @@ class _PodDetailTabState extends State<PodDetailTab> {
     if (_lastSelected != ble.selectedPod) {
       _lastSelected = ble.selectedPod;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (_pageCtrl.hasClients && _pageCtrl.page?.round() != ble.selectedPod - 1) {
-          _pageCtrl.animateToPage(
+        if (ctrl.hasClients && ctrl.page?.round() != ble.selectedPod - 1) {
+          ctrl.animateToPage(
             ble.selectedPod - 1,
             duration: const Duration(milliseconds: 300),
             curve: Curves.easeOut,
@@ -3038,15 +3211,167 @@ class _PodDetailTabState extends State<PodDetailTab> {
       });
     }
 
-    return PageView.builder(
-      controller: _pageCtrl,
-      // Driven by the gateway's reported pod count, so a 2-pod station offers
-      // two pages instead of three dead ones.
-      itemCount: widget.ble.podPageCount,
-      onPageChanged: _onPageChanged,
-      itemBuilder: (_, idx) => _buildPodPage(context, idx + 1, d),
+    // Back returns to the grid rather than leaving the station screen: from
+    // inside a pod, "back" means the cabinet you opened it from.
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _showGrid();
+      },
+      child: PageView.builder(
+        controller: ctrl,
+        // Driven by the gateway's reported pod count, so a 2-pod station
+        // offers two pages instead of three dead ones.
+        itemCount: ble.podPageCount,
+        onPageChanged: _onPageChanged,
+        itemBuilder: (_, idx) => _buildPodPage(context, idx + 1, d),
+      ),
     );
   }
+
+  // ── Station grid ──────────────────────────────────────────────
+  //
+  // Every bay at once, which is how someone standing at the cabinet thinks
+  // about it. The pager underneath still exists and still swipes; this is the
+  // way in to it, replacing a blind swipe through up to twelve pages.
+
+  Widget _buildGrid() {
+    final ble = widget.ble;
+    final n = ble.podPageCount;
+    final live = ble.lastSummaryAt != null &&
+        DateTime.now().difference(ble.lastSummaryAt!) < kFaultStale;
+
+    return RefreshIndicator(
+      color: Palette.accent,
+      backgroundColor: Palette.card,
+      onRefresh: () async {
+        await ble.readPodSummary();
+        await ble.readFaults();
+      },
+      child: SingleChildScrollView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.all(12),
+        child: Column(children: [
+          _Card(
+            title: Row(children: [
+              const Text('THIS STATION'),
+              const SizedBox(width: 8),
+              if (live) const _LiveDot(),
+            ]),
+            action: Text('$n BAYS',
+                style: TextStyle(
+                    fontSize: 10,
+                    color: Palette.textDim,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 1)),
+            child: Column(children: [
+              GridView.count(
+                crossAxisCount: 3,
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                mainAxisSpacing: 10,
+                crossAxisSpacing: 10,
+                childAspectRatio: 1.12,
+                children: [
+                  for (int pod = 1; pod <= n; pod++) _bayTile(pod),
+                ],
+              ),
+              const SizedBox(height: 14),
+              _legend(),
+            ]),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+            child: Text('Tap a bay for its cells, temperatures and faults.',
+                style: TextStyle(fontSize: 11, color: Palette.textDim)),
+          ),
+        ]),
+      ),
+    );
+  }
+
+  Widget _bayTile(int pod) {
+    final ble = widget.ble;
+    final st = podStateFor(ble, pod);
+    final c = podStateColor(st,
+        sev: ble.faults.primary?.podFor(pod)?.worstSev);
+    final flat = st == PodState.notFitted || st == PodState.noData;
+    final soc = (ble.podSummaryFor(pod)?['soc'] as num?);
+
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: () => _openPod(pod),
+        borderRadius: BorderRadius.circular(10),
+        child: Container(
+          decoration: BoxDecoration(
+            color: flat ? Palette.dataBg : c.withValues(alpha: 0.13),
+            border: Border.all(
+                color: flat ? Palette.border : c.withValues(alpha: 0.65),
+                width: flat ? 1 : 1.4),
+            borderRadius: BorderRadius.circular(10),
+          ),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Text(pod.toString().padLeft(2, '0'),
+                  style: TextStyle(
+                      fontSize: 25,
+                      fontWeight: FontWeight.w900,
+                      color: flat ? Palette.textDim : Palette.text,
+                      fontFamily: AppFonts.mono,
+                      letterSpacing: 1)),
+              const SizedBox(height: 5),
+              Text(podStateLabel(st),
+                  style: TextStyle(
+                      fontSize: 8.5,
+                      fontWeight: FontWeight.w900,
+                      color: c,
+                      letterSpacing: 0.6)),
+              // Only where it means something: a bay with no telemetry must
+              // not show "0%", which reads as a flat pack rather than silence.
+              if (soc != null && !flat) ...[
+                const SizedBox(height: 2),
+                Text('${soc.toStringAsFixed(0)}%',
+                    style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: _socColor(soc),
+                        fontFamily: AppFonts.mono)),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _legend() => Wrap(
+        spacing: 14,
+        runSpacing: 7,
+        children: [
+          for (final s in PodState.values)
+            Row(mainAxisSize: MainAxisSize.min, children: [
+              Container(
+                width: 9,
+                height: 9,
+                decoration: BoxDecoration(
+                  color: s == PodState.notFitted || s == PodState.noData
+                      ? Colors.transparent
+                      : podStateColor(s),
+                  border: Border.all(color: podStateColor(s)),
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+              const SizedBox(width: 5),
+              Text(podStateLabel(s),
+                  style: TextStyle(
+                      fontSize: 9.5,
+                      color: Palette.textDim,
+                      fontWeight: FontWeight.w700)),
+            ]),
+        ],
+      );
 
   Widget _buildPodPage(BuildContext context, int podNum, Map<String, dynamic>? d) {
     final ble = widget.ble;
@@ -3067,36 +3392,19 @@ class _PodDetailTabState extends State<PodDetailTab> {
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.all(12),
         child: Column(children: [
-        StaleBanner(ble: ble),
-        if (!ble.isFitted(podNum)) _notFittedCard(podNum, ble),
-        _Card(
-          title: Text('POD $podNum OF ${ble.podPageCount}'),
-          action: GestureDetector(
-            onTap: () => ble.readPodDetail(),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
-              decoration: BoxDecoration(border: Border.all(color: Palette.accent), borderRadius: BorderRadius.circular(4)),
-              child: Text('READ', style: TextStyle(fontSize: 10, color: Palette.accent, fontWeight: FontWeight.w700)),
-            ),
-          ),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: List.generate(ble.podPageCount, (i) {
-              final active = podNum == (i + 1);
-              return Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 4),
-                child: Container(
-                  width: active ? 24 : 8,
-                  height: 8,
-                  decoration: BoxDecoration(
-                    color: active ? Palette.accent : Palette.border,
-                    borderRadius: BorderRadius.circular(4),
-                  ),
-                ),
-              );
-            }),
-          ),
-        ),
+        if (ble.totalPods > 0 && !ble.isFitted(podNum))
+          _notFittedCard(podNum, ble),
+        // The ALL BAYS / POD n OF m / READ card and its twelve bay dots used
+        // to sit here. Opening a pod now shows that pod and nothing else.
+        //
+        // Nothing was stranded by removing it:
+        //   ALL BAYS -> the device Back gesture, already wired to _showGrid()
+        //               by the PopScope in build(); from inside a pod, "back"
+        //               means the cabinet you opened it from.
+        //   READ     -> pull down. This page is wrapped in a RefreshIndicator
+        //               whose onRefresh is the same ble.readPodDetail().
+        //   bay dots -> swipe left/right, which is what the dots described
+        //               rather than controlled; they were never tappable.
         if (data != null) ..._buildPodBody(podNum, data)
         else
           Container(
@@ -3754,6 +4062,14 @@ class SettingsTab extends StatelessWidget {
               ),
             ]),
           ),
+        ),
+
+        // Firmware update - its own page, on the station already connected
+        _Card(
+          title: const Text('FIRMWARE'),
+          child: _cmdButton(context, 'UPDATE FIRMWARE', Palette.accent,
+              () => Navigator.of(context).push(MaterialPageRoute(
+                  builder: (_) => FirmwareScreen(ble: ble)))),
         ),
 
         // Control commands
@@ -5062,7 +5378,8 @@ Widget _fixButton(
   );
 }
 
-Future<void> _runFix(BuildContext context, BleService ble, FixAction a) async {
+Future<void> _runFix(BuildContext context, BleService ble, FixAction a,
+    {bool faultDriven = true}) async {
   if (a.needsConfirm) {
     final ok = await showDialog<bool>(
       context: context,
@@ -5100,10 +5417,15 @@ Future<void> _runFix(BuildContext context, BleService ble, FixAction a) async {
     backgroundColor: Palette.card,
     duration: const Duration(seconds: 4),
     content: Text(
-      // No success claim here. The write only reaches the gateway's command
-      // handler; whether the fault actually clears shows up in the next
-      // Faults notify, which is the thing worth watching.
-      '${a.label} sent — watch the fault clear',
+      // No success claim either way: the write only reaches the gateway's
+      // command handler. What to watch differs, though. The LOCK card on the
+      // pod page is offered precisely WHEN THERE IS NO FAULT - the commonest
+      // reason to unlock is a customer who cannot get their battery out - so
+      // naming a fault there sends the operator hunting for one that was
+      // never raised.
+      faultDriven
+          ? '${a.label} sent — watch the fault clear'
+          : '${a.label} sent — watch the bay',
       style: TextStyle(color: Palette.text, fontSize: 12),
     ),
   ));

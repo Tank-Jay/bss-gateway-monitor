@@ -69,11 +69,26 @@ class StationHealth {
   final String version;
 
   // ── Master (STM32) block — absent until the status read succeeds ──
-  final int? podsOnline, podsOffline, masterFw, masterReset;
+  /// POD NUMBERS, not a packed word. The gateway publishes one 0/1 per pod
+  /// (index 0 = pod 1) because the packed form shipped as `63` for "pods 1-6
+  /// online", which reads as sixty-three pods. A legacy bitmap word is still
+  /// accepted. null means the master status block has not been read yet, which
+  /// is NOT the same as "no pods online".
+  final List<int>? podsOnline, podsOffline;
+  final int? masterFw, masterReset;
   final bool masterCrashed, masterBrownout;
 
   // ── Cabinet sensors — each absent when its probe is not fitted ──
+  /// Current firmware does NOT publish the packed sensor_flags word; it sends
+  /// three named *_fitted keys instead, because 1792 (0x0700) tells a reader
+  /// nothing without the bit table. Kept for older stations, so expect null.
   final int? sensorFlags;
+
+  /// Whether the gateway sent a sensor block at all. Distinct from "no probes
+  /// fitted": with this false the cabinet section is hidden entirely, with it
+  /// true and all three below false it says "none fitted" in words.
+  final bool sensorBlockPresent;
+  final bool climateFitted, waterProbeFitted, smokeProbeFitted;
   final double? cabTempC, cabHumidity;
   final int? waterRaw, smokeRaw;
   final bool waterAlarm, smokeAlarm;
@@ -98,6 +113,10 @@ class StationHealth {
     required this.masterCrashed,
     required this.masterBrownout,
     required this.sensorFlags,
+    required this.sensorBlockPresent,
+    required this.climateFitted,
+    required this.waterProbeFitted,
+    required this.smokeProbeFitted,
     required this.cabTempC,
     required this.cabHumidity,
     required this.waterRaw,
@@ -137,6 +156,51 @@ class StationHealth {
       }
     });
     return out;
+  }
+
+  /// Decodes a per-pod presence field into the pod NUMBERS it names.
+  ///
+  /// Accepts both shapes the gateway has published:
+  ///   [1,1,1,0,1,1]  one 0/1 per pod, index 0 = pod 1   (current)
+  ///   63             a packed uint16 bitmap, bit 0 = pod 1  (legacy)
+  ///
+  /// Returns null only when the field is absent, which means the master status
+  /// block has not been read. An empty list means "read, and nothing online" —
+  /// a different fact, and the screen says so differently.
+  static List<int>? _podNums(dynamic v) {
+    if (v == null) return null;
+    if (v is List) {
+      return [
+        for (var i = 0; i < v.length; i++)
+          if (((v[i] as num?)?.toInt() ?? 0) != 0) i + 1
+      ];
+    }
+    if (v is num) {
+      final m = v.toInt();
+      // 16 bits, because the master's bitmap is a uint16. Do NOT bound this by
+      // `slaves`: that key is the count of pods ONLINE, not the cabinet size,
+      // so using it would hide every pod above the online count.
+      return [for (var i = 0; i < 16; i++) if ((m >> i) & 1 == 1) i + 1];
+    }
+    return null;
+  }
+
+  /// A named *_fitted key wins when present; otherwise fall back to the bit in
+  /// the legacy packed word. Absent in both shapes means not fitted.
+  static bool _fittedFlag(Map<String, dynamic> j, String key, int legacyMask) {
+    if (j.containsKey(key)) {
+      return ((j[key] as num?)?.toInt() ?? 0) != 0;
+    }
+    final sf = j['sensor_flags'];
+    if (sf is num) return (sf.toInt() & legacyMask) != 0;
+    if (sf is String) {
+      final t = sf.trim();
+      final v = (t.startsWith('0x') || t.startsWith('0X'))
+          ? int.tryParse(t.substring(2), radix: 16)
+          : int.tryParse(t);
+      if (v != null) return (v & legacyMask) != 0;
+    }
+    return false;
   }
 
   /// Returns null when the frame carries no station_id — a truncated payload
@@ -194,13 +258,23 @@ class StationHealth {
       sdMounted: (j['sd_mounted'] as String?) ?? '',
       pods: asInt('slaves'),
       version: (j['version'] as String?) ?? '',
-      podsOnline: asInt('pods_online'),
-      podsOffline: asInt('pods_offline'),
+      podsOnline: _podNums(j['pods_online']),
+      podsOffline: _podNums(j['pods_offline']),
       masterFw: asHexOrInt('master_fw'),
       masterReset: asInt('master_reset'),
       masterCrashed: asBool('master_crashed'),
       masterBrownout: asBool('master_brownout'),
       sensorFlags: asHexOrInt('sensor_flags'),
+      sensorBlockPresent: j.containsKey('dht11_fitted') ||
+                          j.containsKey('water_fitted') ||
+                          j.containsKey('smoke_fitted') ||
+                          j.containsKey('sensor_flags'),
+      climateFitted:
+          _fittedFlag(j, 'dht11_fitted', SensorFlags.dht11Fitted),
+      waterProbeFitted:
+          _fittedFlag(j, 'water_fitted', SensorFlags.waterFitted),
+      smokeProbeFitted:
+          _fittedFlag(j, 'smoke_fitted', SensorFlags.smokeFitted),
       cabTempC: asDouble('cab_temp_c'),
       cabHumidity: asDouble('cab_humidity'),
       waterRaw: asInt('water_raw'),
@@ -228,27 +302,14 @@ class StationHealth {
     return 'v${(v >> 8) & 0xFF}.${v & 0xFF}';
   }
 
-  /// Pod numbers the MASTER believes are responding. Read from the bitmap
-  /// rather than the pod list, so it reflects the STM32's own debounced view.
-  List<int> get onlinePods {
-    final m = podsOnline;
-    final n = pods ?? 0;
-    if (m == null) return const [];
-    return [for (var i = 0; i < n; i++) if ((m >> i) & 1 == 1) i + 1];
-  }
+  /// Pod numbers the MASTER believes are responding. The STM32's own debounced
+  /// view, decoded in the parser - see _podNums for the two accepted shapes.
+  List<int> get onlinePods  => podsOnline  ?? const [];
+  List<int> get offlinePods => podsOffline ?? const [];
 
-  List<int> get offlinePods {
-    final m = podsOffline;
-    final n = pods ?? 0;
-    if (m == null) return const [];
-    return [for (var i = 0; i < n; i++) if ((m >> i) & 1 == 1) i + 1];
-  }
-
-  bool _fitted(int mask) => ((sensorFlags ?? 0) & mask) != 0;
-
-  bool get hasClimate    => _fitted(SensorFlags.dht11Fitted);
-  bool get hasWaterProbe => _fitted(SensorFlags.waterFitted);
-  bool get hasSmokeProbe => _fitted(SensorFlags.smokeFitted);
+  bool get hasClimate    => climateFitted;
+  bool get hasWaterProbe => waterProbeFitted;
+  bool get hasSmokeProbe => smokeProbeFitted;
   bool get hasAnySensor  => hasClimate || hasWaterProbe || hasSmokeProbe;
 
   /// Anything here should interrupt the operator, not sit in a list.
@@ -303,6 +364,36 @@ class PodLock {
     );
   }
 
+  /// Positional form: one array per pod, decoded against the frame's own `fmt`
+  /// column list rather than hard-coded indices, so a field appended to the
+  /// firmware's `fmt` cannot silently shift the meaning of the others.
+  ///
+  /// `lock` is a NUMBER here (1 open, 0 close) where the object form sent the
+  /// strings "open"/"close"; it is mapped back so isOpen keeps working.
+  /// `raw` and `relay` are not in this form at all - they moved to the POD
+  /// DETAIL channel - so they read 0, which no lock screen uses.
+  static PodLock? fromArray(List<dynamic> row, Map<String, int> col) {
+    int? at(String name) {
+      final i = col[name];
+      if (i == null || i < 0 || i >= row.length) return null;
+      return (row[i] as num?)?.toInt();
+    }
+
+    final p = at('pod');
+    if (p == null) return null;
+
+    final lk = at('lock') ?? 0;
+    return PodLock(
+      pod: p,
+      lock: lk != 0 ? 'open' : 'close',
+      raw: at('raw') ?? 0,
+      relay: at('relay') ?? 0,
+      online: (at('online') ?? 0) != 0,
+      swapping: (at('swap') ?? 0) != 0,
+      swapTimeout: at('swap_to') ?? 0,
+    );
+  }
+
   @override
   String toString() => 'Pod $pod $lock${swapping ? " (swapping)" : ""}';
 }
@@ -328,10 +419,25 @@ class PodLockSet {
     final list = j['locks'];
     if (list is! List) return null;
 
+    // Column order for the positional form. Absent `fmt` means the old
+    // object-per-pod frame, handled by the `e is Map` branch below.
+    final col = <String, int>{};
+    final fmt = j['fmt'];
+    if (fmt is List) {
+      for (var i = 0; i < fmt.length; i++) {
+        final name = fmt[i];
+        if (name is String) col[name] = i;
+      }
+    }
+
     final map = <int, PodLock>{};
     for (final e in list) {
-      if (e is! Map) continue;
-      final pl = PodLock.fromJson(e.cast<String, dynamic>());
+      PodLock? pl;
+      if (e is Map) {
+        pl = PodLock.fromJson(e.cast<String, dynamic>());
+      } else if (e is List && col.isNotEmpty) {
+        pl = PodLock.fromArray(e, col);
+      }
       if (pl != null) map[pl.pod] = pl;
     }
 

@@ -24,10 +24,10 @@
 /// strings means a fault never appears with two different wordings on one
 /// screen. Use [FaultCode.sentence] when rendering the text standalone.
 const List<String> kPodText = [
-  'BMS comm lost',        // bit 0 — POD-01
+  'BMS is Not Connected',        // bit 0 — POD-01
   'lock failed to open',  // bit 1 — POD-02
-  'lock stuck',           // bit 2 — POD-03
-  'STM32 no-echo',        // bit 3 — POD-04
+  'lock is still Open',           // bit 2 — POD-03
+  'Master no-echo',        // bit 3 — POD-04
   'cell over-voltage',    // bit 4 — POD-05
   'cell under-voltage',   // bit 5 — POD-06
   'over-temperature',     // bit 6 — POD-07
@@ -36,11 +36,11 @@ const List<String> kPodText = [
 
 /// Station fault text, bit 0..9 → STA-01..STA-10. Verbatim from Fault_StaText().
 const List<String> kStaText = [
-  'SD card fault',           // bit 0 — STA-01
+  'SD card Not Mounted',           // bit 0 — STA-01
   'Time not synced',         // bit 1 — STA-02
   'Cloud link down',         // bit 2 — STA-03
   'WiFi disconnected',       // bit 3 — STA-04
-  'RS485/STM32 link dead',   // bit 4 — STA-05
+  'RS485 Master-Slave link dead',   // bit 4 — STA-05
   'Abnormal reboot',         // bit 5 — STA-06
   'Brownout reset',          // bit 6 — STA-07
   'Audio module not ready',  // bit 7 — STA-08

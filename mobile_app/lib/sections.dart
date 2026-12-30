@@ -1,5 +1,11 @@
 // ══════════════════════════════════════════════════════════════
-//  sections.dart - the two things this app can monitor
+//  sections.dart - the three things this app can do
+//
+//  Third section (server.dart): open pods on one station through the MQTT
+//  broker instead of BLE, for when the phone is not at the station.
+//
+//  Fourth section (firmware_screen.dart): install new gateway firmware over
+//  BLE from a signed file.
 //
 //  The app has always done two unrelated jobs: watch ONE station over a
 //  direct BLE link, and survey MANY stations advertising as mesh nodes.
@@ -18,7 +24,9 @@
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'firmware_screen.dart';
 import 'main.dart';
+import 'server.dart';
 import 'theme.dart';
 
 class SectionScreen extends StatelessWidget {
@@ -99,6 +107,40 @@ class SectionScreen extends StatelessWidget {
                 primary: false,
                 onTap: () => Navigator.of(context).push(
                   MaterialPageRoute(builder: (_) => const MeshScreen()),
+                ),
+              ),
+
+              const SizedBox(height: 14),
+
+              _SectionCard(
+                icon: Icons.cloud_outlined,
+                title: 'One Station Server',
+                subtitle: 'One station through the MQTT broker',
+                body: 'Connect to the MQTT broker and open pods 1 to 12 on '
+                    'one station from anywhere. Send only: it does not show '
+                    "the station's data or replies.",
+                badge: 'SEND ONLY',
+                badgeColor: t.blue,
+                primary: false,
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute(builder: (_) => const ServerScreen()),
+                ),
+              ),
+
+              const SizedBox(height: 14),
+
+              _SectionCard(
+                icon: Icons.system_update_alt,
+                title: 'Update Firmware',
+                subtitle: 'New gateway firmware over BLE',
+                body: 'Pick a signed firmware file on this phone and install '
+                    'it on the station next to you. The station goes back to '
+                    'its old firmware if the new one does not start.',
+                badge: 'NEEDS BLE UPDATE FIRMWARE',
+                badgeColor: t.amber,
+                primary: false,
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute(builder: (_) => const FirmwareScreen()),
                 ),
               ),
 
