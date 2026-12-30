@@ -44,9 +44,4 @@ void main() {
     expect(find.text('Jaytank'), findsNothing);
     expect(find.textContaining('SIGN OUT'), findsNothing);
   });
-
-  test('never offers the Administrator APK as an update', () async {
-    expect(await UpdateChecker.check(), isNull);
-    expect(AppProfile.userService.checkForUpdates, isFalse);
-  });
 }

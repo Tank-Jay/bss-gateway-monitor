@@ -21,3 +21,13 @@ The Gradle files are not in Git. After a fresh clone, create them first, as
     (cd android && python3 ../../.github/scripts/raise_plugin_compilesdk.py)
 
 Delete the `test/widget_test.dart` that `flutter create` adds.
+
+## Releasing an update
+
+1. Raise `version:` in `pubspec.yaml`, for example `1.1.0+4` to `1.1.1+5`.
+2. Push to `main`. GitHub builds, signs and publishes the APK.
+3. Phones show "Update available" the next time the app is opened.
+
+A change made only in `mobile_app` does not reach this app until step 1.
+APKs built on a PC have a different signature and cannot be updated by GitHub
+releases, so give users the APK from GitHub.

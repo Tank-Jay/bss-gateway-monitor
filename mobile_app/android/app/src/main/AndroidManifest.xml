@@ -3,6 +3,13 @@
 
     <!-- Internet (GitHub update checker) -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Lets the updater open Android's installer; the user still confirms -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
+    <!-- open_filex asks for these, but the updater opens only its own file -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" tools:node="remove" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" tools:node="remove" />
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" tools:node="remove" />
 
     <!-- BLE permissions — Android 12+ (API 31+) -->
     <uses-permission android:name="android.permission.BLUETOOTH_SCAN"

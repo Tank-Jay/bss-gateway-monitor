@@ -33,6 +33,7 @@ import 'main.dart';
 import 'server.dart';
 import 'test_tab.dart';
 import 'theme.dart';
+import 'update_banner.dart';
 
 class SectionScreen extends StatelessWidget {
   const SectionScreen({super.key});
@@ -50,6 +51,7 @@ class SectionScreen extends StatelessWidget {
           child: ListView(
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
             children: [
+              const UpdateBanner(),
               Row(
                 children: [
                   Expanded(

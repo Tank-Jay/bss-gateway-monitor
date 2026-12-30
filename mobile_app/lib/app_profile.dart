@@ -28,10 +28,10 @@ class AppProfile {
   /// False opens the app straight on the sections, with no sign out.
   final bool requireLogin;
 
-  /// The updater reads the newest GitHub release, which is always the
-  /// Administrator APK. Any other app must keep this off, or it would offer
-  /// its users the Administrator app.
-  final bool checkForUpdates;
+  /// Start of this app's APK file name on GitHub. All apps are released from
+  /// one repo, so this is what stops one app offering another app's APK. Must
+  /// match the "Rename APK" step of the app's workflow.
+  final String apkPrefix;
 
   const AppProfile._({
     required this.name,
@@ -43,7 +43,7 @@ class AppProfile {
     required this.showMesh,
     required this.showTest,
     required this.requireLogin,
-    required this.checkForUpdates,
+    required this.apkPrefix,
   });
 
   static const administrator = AppProfile._(
@@ -56,7 +56,7 @@ class AppProfile {
     showMesh: true,
     showTest: true,
     requireLogin: true,
-    checkForUpdates: true,
+    apkPrefix: 'bss-gateway-monitor-',
   );
 
   static const userService = AppProfile._(
@@ -69,7 +69,7 @@ class AppProfile {
     showMesh: false,
     showTest: false,
     requireLogin: false,
-    checkForUpdates: false,
+    apkPrefix: 'user-service-',
   );
 
   /// Set once, before runApp.

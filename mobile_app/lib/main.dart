@@ -10,7 +10,6 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'dart:io';
 import 'package:http/http.dart' as http;
-import 'package:url_launcher/url_launcher.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:path_provider/path_provider.dart';
@@ -25,6 +24,7 @@ import 'health.dart';
 import 'theme.dart';
 import 'sections.dart';
 import 'testkit.dart';
+import 'update_banner.dart';
 
 // ══════════════════════════════════════════════════════════════
 //  BLE UUIDs — must match BLE_handler.h
@@ -630,7 +630,10 @@ class UpdateInfo {
   final String apkUrl;
   final String releaseNotes;
   final String releasePageUrl;
-  UpdateInfo({required this.latestVersion, required this.apkUrl, required this.releaseNotes, required this.releasePageUrl});
+
+  /// Checksum GitHub lists for the APK, when it lists one.
+  final String? sha256;
+  UpdateInfo({this.sha256, required this.latestVersion, required this.apkUrl, required this.releaseNotes, required this.releasePageUrl});
 }
 
 /// When this APK was built, injected at build time:
@@ -667,16 +670,10 @@ class UpdateChecker {
       'v$_currentVersion+$_currentBuild · $kBuildStamp';
 
   static List<int> _parseVersion(String v) {
-    // "v1.0.2-build8" -> [1, 0, 2];  "1.0.1" -> [1, 0, 1]
-    var s = v.trim();
-    if (s.startsWith('v') || s.startsWith('V')) s = s.substring(1);
-    final dash = s.indexOf('-');
-    if (dash >= 0) s = s.substring(0, dash);
-    final plus = s.indexOf('+');
-    if (plus >= 0) s = s.substring(0, plus);
-    final parts = s.split('.').map((p) => int.tryParse(p.replaceAll(RegExp(r'[^0-9]'), '')) ?? 0).toList();
-    while (parts.length < 3) parts.add(0);
-    return parts;
+    // "v1.0.2-build8" and "user-service-v1.0.2-build8" -> [1, 0, 2]
+    final m = RegExp(r'(\d+)\.(\d+)(?:\.(\d+))?').firstMatch(v);
+    if (m == null) return [0, 0, 0];
+    return [for (var i = 1; i <= 3; i++) int.parse(m.group(i) ?? '0')];
   }
 
   static int _cmpVersion(String a, String b) {
@@ -688,29 +685,44 @@ class UpdateChecker {
     return 0;
   }
 
+  /// The newest release of THIS app that is newer than [current], or null.
+  /// [releases] is GitHub's release list, which holds every app's releases.
+  static UpdateInfo? pick(
+      List<dynamic> releases, String current, String apkPrefix) {
+    UpdateInfo? best;
+    for (final r in releases.whereType<Map<String, dynamic>>()) {
+      if (r['draft'] == true || r['prerelease'] == true) continue;
+      final tag = (r['tag_name'] as String?) ?? '';
+      if (_cmpVersion(tag, best?.latestVersion ?? current) <= 0) continue;
+      for (final a in (r['assets'] as List?) ?? const []) {
+        final name = (a['name'] as String?) ?? '';
+        final url = a['browser_download_url'] as String?;
+        if (url == null || !name.startsWith(apkPrefix) || !name.endsWith('.apk')) {
+          continue;
+        }
+        final digest = (a['digest'] as String?) ?? '';
+        best = UpdateInfo(
+          latestVersion: 'v${_parseVersion(tag).join('.')}',
+          apkUrl: url,
+          releaseNotes: (r['body'] as String?) ?? '',
+          releasePageUrl: (r['html_url'] as String?) ?? '',
+          sha256: digest.startsWith('sha256:') ? digest.substring(7) : null,
+        );
+        break;
+      }
+    }
+    return best;
+  }
+
   static Future<UpdateInfo?> check() async {
-    if (!AppProfile.current.checkForUpdates) return null;
     try {
       final resp = await http
-          .get(Uri.parse('https://api.github.com/repos/$repo/releases/latest'))
+          .get(Uri.parse(
+              'https://api.github.com/repos/$repo/releases?per_page=100'))
           .timeout(const Duration(seconds: 8));
       if (resp.statusCode != 200) return null;
-      final data = json.decode(resp.body) as Map<String, dynamic>;
-      final tag = (data['tag_name'] as String?) ?? '';
-      final notes = (data['body'] as String?) ?? '';
-      final htmlUrl = (data['html_url'] as String?) ?? '';
-      final assets = (data['assets'] as List?) ?? [];
-      String? apk;
-      for (final a in assets) {
-        final name = (a['name'] as String?) ?? '';
-        if (name.endsWith('.apk')) {
-          apk = a['browser_download_url'] as String?;
-          break;
-        }
-      }
-      if (apk == null || tag.isEmpty) return null;
-      if (_cmpVersion(tag, _currentVersion) <= 0) return null;
-      return UpdateInfo(latestVersion: tag, apkUrl: apk, releaseNotes: notes, releasePageUrl: htmlUrl);
+      return pick(json.decode(resp.body) as List, _currentVersion,
+          AppProfile.current.apkPrefix);
     } catch (_) {
       return null;
     }
@@ -1940,24 +1952,11 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> {
   final _ble = BleService();
   int _tabIdx = 0;
-  UpdateInfo? _update;
 
   @override
   void initState() {
     super.initState();
     _ble.addListener(_refresh);
-    WidgetsBinding.instance.addPostFrameCallback((_) => _checkForUpdate());
-  }
-
-  Future<void> _checkForUpdate() async {
-    final info = await UpdateChecker.check();
-    if (info != null && mounted) setState(() => _update = info);
-  }
-
-  Future<void> _openUpdate() async {
-    if (_update == null) return;
-    final uri = Uri.parse(_update!.apkUrl);
-    await launchUrl(uri, mode: LaunchMode.externalApplication);
   }
 
   @override
@@ -2104,30 +2103,7 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
       ),
       body: Column(children: [
-        if (_update != null)
-          Material(
-            color: Palette.accent,
-            child: InkWell(
-              onTap: _openUpdate,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                child: Row(children: [
-                  Icon(Icons.system_update, color: Palette.bg, size: 18),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      'Update available: ${_update!.latestVersion} — tap to download',
-                      style: TextStyle(color: Palette.bg, fontSize: 12, fontWeight: FontWeight.w700),
-                    ),
-                  ),
-                  GestureDetector(
-                    onTap: () => setState(() => _update = null),
-                    child: Icon(Icons.close, color: Palette.bg, size: 18),
-                  ),
-                ]),
-              ),
-            ),
-          ),
+        const UpdateBanner(),
         Expanded(child: pages[_tabIdx]),
       ]),
       bottomNavigationBar: BottomNavigationBar(

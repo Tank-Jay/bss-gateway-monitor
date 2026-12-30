@@ -1,7 +1,7 @@
 name: user_service
 description: User Service - station manager app. Shares its code with ../mobile_app
 publish_to: 'none'
-version: 1.0.2+3
+version: 1.1.0+4
 
 environment:
   sdk: '>=3.0.0 <4.0.0'
