@@ -294,7 +294,8 @@ class _TestTabState extends State<TestTab> {
             ],
           ),
           const SizedBox(height: 10),
-          child,
+          // Own Material, so taps on the switches show on the card colour.
+          Material(type: MaterialType.transparency, child: child),
         ],
       ),
     );
