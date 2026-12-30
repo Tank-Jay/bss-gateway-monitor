@@ -1,7 +1,10 @@
 // ══════════════════════════════════════════════════════════════
 //  test_tab.dart - the commissioning screen
 //
-//  One tab, five panels, in the order an engineer works through them:
+//  TestScreen is the section opened from the front door (sections.dart). It
+//  owns its BLE link; TestTab is the content below its header.
+//
+//  Five panels, in the order an engineer works through them:
 //
 //    LINK      live proof the streams are actually streaming
 //    SELF-TEST the scripted run and its verdict
@@ -59,6 +62,141 @@ class GoldenStore {
   static Future<void> clear(String sid) async {
     final p = await SharedPreferences.getInstance();
     await p.remove(_key(sid));
+  }
+}
+
+/// The Station Test section: connects to a station of its own and drops the
+/// link when closed.
+class TestScreen extends StatefulWidget {
+  const TestScreen({super.key});
+
+  @override
+  State<TestScreen> createState() => _TestScreenState();
+}
+
+class _TestScreenState extends State<TestScreen> {
+  final _ble = BleService();
+
+  bool get _testRunning => _ble.selfTest.running || _ble.soak.running;
+
+  @override
+  void initState() {
+    super.initState();
+    _ble.addListener(_refresh);
+    _ble.selfTest.addListener(_refresh);
+    _ble.soak.addListener(_refresh);
+  }
+
+  @override
+  void dispose() {
+    _ble.removeListener(_refresh);
+    _ble.selfTest.removeListener(_refresh);
+    _ble.soak.removeListener(_refresh);
+    if (_ble.selfTest.running) _ble.selfTest.cancel();
+    if (_ble.soak.running) _ble.soak.stop();
+    _ble.disconnect();
+    super.dispose();
+  }
+
+  void _refresh() {
+    if (mounted) setState(() {});
+  }
+
+  /// Closing the page drops the link, which would silently throw away an
+  /// hours-long soak. Ask first.
+  Future<void> _confirmLeave() async {
+    final leave = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('Stop the test?'),
+        content: const Text(
+            'A test is still running. Leaving this page stops it and '
+            'disconnects from the station.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(c, false),
+              child: const Text('KEEP TESTING')),
+          TextButton(
+              onPressed: () => Navigator.pop(c, true),
+              child: const Text('STOP AND LEAVE')),
+        ],
+      ),
+    );
+    if (leave == true && mounted) Navigator.of(context).pop();
+  }
+
+  void _onConnTap() {
+    if (_ble.state == ConnectionState.connected) {
+      _ble.disconnect();
+    } else if (_ble.state == ConnectionState.disconnected) {
+      // Cancel a pending retry first, or it fights the picker's scan.
+      if (_ble.autoReconnecting) _ble.disconnect();
+      showModalBottomSheet(
+        context: context,
+        backgroundColor: Palette.card,
+        isScrollControlled: true,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        ),
+        builder: (_) => DevicePickerSheet(ble: _ble),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final (label, color) = _ble.autoReconnecting
+        ? ('RECONNECTING...', Palette.warn)
+        : switch (_ble.state) {
+            ConnectionState.connected => ('DISCONNECT', Palette.success),
+            ConnectionState.connecting => ('CONNECTING...', Palette.warn),
+            ConnectionState.scanning => ('SCANNING...', Palette.warn),
+            ConnectionState.disconnected => ('CONNECT', Palette.danger),
+          };
+    return PopScope(
+      canPop: !_testRunning,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _confirmLeave();
+      },
+      child: Scaffold(
+        backgroundColor: Palette.bg,
+        appBar: AppBar(
+          backgroundColor: Palette.card,
+          elevation: 0,
+          title: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('Station Test',
+                  style: TextStyle(
+                      fontSize: 17,
+                      fontWeight: FontWeight.w900,
+                      color: Palette.accent)),
+              Text(_ble.deviceName ?? 'Not Connected',
+                  style: TextStyle(fontSize: 11, color: Palette.textDim)),
+            ],
+          ),
+          actions: [
+            Padding(
+              padding: const EdgeInsets.only(right: 12),
+              child: TextButton(
+                onPressed: _onConnTap,
+                style: TextButton.styleFrom(
+                  backgroundColor: color,
+                  foregroundColor:
+                      color == Palette.warn ? Colors.black : Colors.white,
+                  shape: const StadiumBorder(),
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                ),
+                child: Text(label,
+                    style: const TextStyle(
+                        fontSize: 11, fontWeight: FontWeight.w700)),
+              ),
+            ),
+          ],
+        ),
+        body: TestTab(ble: _ble),
+      ),
+    );
   }
 }
 

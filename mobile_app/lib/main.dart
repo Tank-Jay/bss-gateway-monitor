@@ -15,6 +15,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:fl_chart/fl_chart.dart';
+import 'app_profile.dart';
 import 'faults.dart';
 import 'firmware.dart';
 import 'firmware_screen.dart';
@@ -24,7 +25,6 @@ import 'health.dart';
 import 'theme.dart';
 import 'sections.dart';
 import 'testkit.dart';
-import 'test_tab.dart';
 
 // ══════════════════════════════════════════════════════════════
 //  BLE UUIDs — must match BLE_handler.h
@@ -414,7 +414,10 @@ class Exporter {
 // ══════════════════════════════════════════════════════════════
 //  Main
 // ══════════════════════════════════════════════════════════════
-void main() async {
+void main() => runBssApp(AppProfile.administrator);
+
+Future<void> runBssApp(AppProfile profile) async {
+  AppProfile.current = profile;
   WidgetsFlutterBinding.ensureInitialized();
   await loadSavedTheme();
   await loadDevMode();
@@ -439,12 +442,14 @@ class BssApp extends StatelessWidget {
           statusBarIconBrightness: isLight ? Brightness.dark : Brightness.light,
         ));
         return MaterialApp(
-          title: 'BSS Gateway Monitor',
+          title: AppProfile.current.name,
           debugShowCheckedModeBanner: false,
           themeMode: mode,
           theme: _buildTheme(false),
           darkTheme: _buildTheme(true),
-          home: const LoginScreen(),
+          home: AppProfile.current.requireLogin
+              ? const LoginScreen()
+              : const SectionScreen(),
         );
       },
     );
@@ -548,7 +553,7 @@ class _LoginScreenState extends State<LoginScreen> {
               children: [
                 Text('BSS',
                   style: TextStyle(fontSize: 44, fontWeight: FontWeight.w900, color: Palette.accent, letterSpacing: 4)),
-                Text('GATEWAY MONITOR',
+                Text(AppProfile.current.loginTitle,
                   style: TextStyle(fontSize: 16, fontWeight: FontWeight.w900, color: Palette.text, letterSpacing: 1)),
                 const SizedBox(height: 4),
                 Text('Sign in to continue',
@@ -684,6 +689,7 @@ class UpdateChecker {
   }
 
   static Future<UpdateInfo?> check() async {
+    if (!AppProfile.current.checkForUpdates) return null;
     try {
       final resp = await http
           .get(Uri.parse('https://api.github.com/repos/$repo/releases/latest'))
@@ -2042,7 +2048,6 @@ class _HomeScreenState extends State<HomeScreen> {
       DashboardTab(ble: _ble, onOpenDiagnostics: () => setState(() => _tabIdx = 2)),
       PodDetailTab(ble: _ble),
       DiagnosticsTab(ble: _ble),
-      TestTab(ble: _ble),
       if (devMode) LogTab(ble: _ble),
       SettingsTab(ble: _ble),
     ];
@@ -2062,7 +2067,7 @@ class _HomeScreenState extends State<HomeScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text('BSS Gateway',
+                  Text(AppProfile.current.shortName,
                     style: TextStyle(fontSize: 17, fontWeight: FontWeight.w900, color: Palette.accent, letterSpacing: 1)),
                   Text(_ble.deviceName ?? 'Not Connected',
                     style: TextStyle(fontSize: 11, color: Palette.textDim)),
@@ -2139,7 +2144,6 @@ class _HomeScreenState extends State<HomeScreen> {
           const BottomNavigationBarItem(icon: Icon(Icons.battery_charging_full_outlined, size: 20), activeIcon: Icon(Icons.battery_charging_full, size: 20), label: 'Pods'),
           BottomNavigationBarItem(
             icon: _diagIcon(false), activeIcon: _diagIcon(true), label: 'Faults'),
-          const BottomNavigationBarItem(icon: Icon(Icons.fact_check_outlined, size: 20), activeIcon: Icon(Icons.fact_check, size: 20), label: 'Test'),
           if (devMode)
             const BottomNavigationBarItem(icon: Icon(Icons.list_alt_outlined, size: 20), activeIcon: Icon(Icons.list_alt, size: 20), label: 'Log'),
           const BottomNavigationBarItem(icon: Icon(Icons.person_outlined, size: 20), activeIcon: Icon(Icons.person, size: 20), label: 'Profile'),
@@ -3440,7 +3444,7 @@ class _PodDetailTabState extends State<PodDetailTab> {
 
   /// Cross-checks the pod's own numbers against each other.
   ///
-  /// The same checks the Test tab runs, surfaced where the data actually is:
+  /// The same checks the Station Test section runs, surfaced where the data actually is:
   /// a pack whose cells do not add up to its reported voltage should be
   /// visible during ordinary use, not only when somebody remembers to run a
   /// self-test. Silent when everything passes - a green tick on every screen
@@ -3840,11 +3844,11 @@ class SettingsTab extends StatelessWidget {
               shape: BoxShape.circle,
               gradient: LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: [Palette.accent, Palette.accent.withOpacity(0.6)]),
             ),
-            child: const Center(child: Text('JT', style: TextStyle(fontSize: 26, fontWeight: FontWeight.w700, color: Colors.white))),
+            child: Center(child: Text(AppProfile.current.userInitials, style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w700, color: Colors.white))),
           ),
           const SizedBox(height: 10),
-          const Text('Jaytank', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w900, letterSpacing: 1)),
-          Text('Administrator', style: TextStyle(fontSize: 13, color: Palette.textDim, fontWeight: FontWeight.w600)),
+          Text(AppProfile.current.userName, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w900, letterSpacing: 1)),
+          Text(AppProfile.current.role, style: TextStyle(fontSize: 13, color: Palette.textDim, fontWeight: FontWeight.w600)),
           const SizedBox(height: 8),
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
@@ -4094,7 +4098,7 @@ class SettingsTab extends StatelessWidget {
         _Card(
           title: const Text('ABOUT'),
           child: Column(children: [
-            _aboutRow(Icons.phone_android, 'BSS Gateway Monitor', UpdateChecker.fullVersionLabel, Palette.volt),
+            _aboutRow(Icons.phone_android, AppProfile.current.name, UpdateChecker.fullVersionLabel, Palette.volt),
             _aboutRow(Icons.person, 'Developed by', 'Jay Tank', Palette.success),
             _aboutRow(Icons.settings, 'Station ID', '${ble.stationInfo?['station_id'] ?? 'Not connected'}', Palette.warn),
             _aboutRow(Icons.memory, 'Firmware', '${ble.stationInfo?['version'] ?? '--'} · ${ble.stationInfo?['fw_date'] ?? ''}', Palette.danger),
@@ -4102,7 +4106,7 @@ class SettingsTab extends StatelessWidget {
         ),
 
         // Logout
-        SizedBox(
+        if (AppProfile.current.requireLogin) SizedBox(
           width: double.infinity,
           height: 50,
           child: OutlinedButton(

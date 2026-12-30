@@ -1,10 +1,13 @@
 // ══════════════════════════════════════════════════════════════
-//  sections.dart - the three things this app can do
+//  sections.dart - the front door: one card per thing this app can do
 //
 //  Third section (server.dart): open pods on one station through the MQTT
 //  broker instead of BLE, for when the phone is not at the station.
 //
-//  Fourth section (firmware_screen.dart): install new gateway firmware over
+//  Fourth section (test_tab.dart): commissioning checks on one station over
+//  its own BLE link. It used to be a tab inside One Station Data.
+//
+//  Fifth section (firmware_screen.dart): install new gateway firmware over
 //  BLE from a signed file.
 //
 //  The app has always done two unrelated jobs: watch ONE station over a
@@ -24,9 +27,11 @@
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'app_profile.dart';
 import 'firmware_screen.dart';
 import 'main.dart';
 import 'server.dart';
+import 'test_tab.dart';
 import 'theme.dart';
 
 class SectionScreen extends StatelessWidget {
@@ -35,6 +40,7 @@ class SectionScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = Tone.of(context);
+    final app = AppProfile.current;
 
     return Scaffold(
       backgroundColor: t.bg,
@@ -51,7 +57,7 @@ class SectionScreen extends StatelessWidget {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          'BSS Gateway',
+                          AppProfile.current.shortName,
                           style: TextStyle(
                             fontFamily: AppFonts.ui,
                             fontSize: AppSize.fxl,
@@ -65,11 +71,12 @@ class SectionScreen extends StatelessWidget {
                       ],
                     ),
                   ),
-                  IconButton(
-                    tooltip: 'Sign out',
-                    onPressed: () => _signOut(context),
-                    icon: Icon(Icons.logout, size: 20, color: t.textSoft),
-                  ),
+                  if (app.requireLogin)
+                    IconButton(
+                      tooltip: 'Sign out',
+                      onPressed: () => _signOut(context),
+                      icon: Icon(Icons.logout, size: 20, color: t.textSoft),
+                    ),
                 ],
               ),
 
@@ -95,22 +102,23 @@ class SectionScreen extends StatelessWidget {
 
               const SizedBox(height: 14),
 
-              _SectionCard(
-                icon: Icons.hub_outlined,
-                title: 'Mesh Station Data',
-                subtitle: 'Many stations as mesh nodes',
-                body: 'Surveys stations advertising on BLE Mesh and shows '
-                    'which are provisioned, which are faulted, and which have '
-                    'gone quiet.',
-                badge: 'NEEDS MESH FIRMWARE',
-                badgeColor: t.amber,
-                primary: false,
-                onTap: () => Navigator.of(context).push(
-                  MaterialPageRoute(builder: (_) => const MeshScreen()),
+              if (app.showMesh) ...[
+                _SectionCard(
+                  icon: Icons.hub_outlined,
+                  title: 'Mesh Station Data',
+                  subtitle: 'Many stations as mesh nodes',
+                  body: 'Surveys stations advertising on BLE Mesh and shows '
+                      'which are provisioned, which are faulted, and which have '
+                      'gone quiet.',
+                  badge: 'NEEDS MESH FIRMWARE',
+                  badgeColor: t.amber,
+                  primary: false,
+                  onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute(builder: (_) => const MeshScreen()),
+                  ),
                 ),
-              ),
-
-              const SizedBox(height: 14),
+                const SizedBox(height: 14),
+              ],
 
               _SectionCard(
                 icon: Icons.cloud_outlined,
@@ -129,6 +137,24 @@ class SectionScreen extends StatelessWidget {
 
               const SizedBox(height: 14),
 
+              if (app.showTest) ...[
+                _SectionCard(
+                  icon: Icons.fact_check_outlined,
+                  title: 'Station Test',
+                  subtitle: 'Test one station over BLE',
+                  body: 'Connect to one station and check it: link quality, '
+                      'self-test, long soak test, config audit and raw '
+                      'commands.',
+                  badge: 'READY',
+                  badgeColor: t.green,
+                  primary: false,
+                  onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute(builder: (_) => const TestScreen()),
+                  ),
+                ),
+                const SizedBox(height: 14),
+              ],
+
               _SectionCard(
                 icon: Icons.system_update_alt,
                 title: 'Update Firmware',
@@ -144,33 +170,35 @@ class SectionScreen extends StatelessWidget {
                 ),
               ),
 
-              const SizedBox(height: 16),
+              if (app.showMesh) ...[
+                const SizedBox(height: 16),
 
-              Container(
-                padding: const EdgeInsets.all(13),
-                decoration: appTint(t.amber, radius: AppRadius.rSm),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Icon(Icons.info_outline, size: 17, color: t.amber),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Text(
-                        'Gateways on the current firmware are single-link GATT '
-                        'peripherals, not mesh nodes. Use One Station Data. '
-                        'The mesh section stays empty until a gateway is '
-                        'flashed with a mesh build.',
-                        style: TextStyle(
-                          fontFamily: AppFonts.ui,
-                          fontSize: AppSize.fxs,
-                          height: 1.45,
-                          color: t.textMid,
+                Container(
+                  padding: const EdgeInsets.all(13),
+                  decoration: appTint(t.amber, radius: AppRadius.rSm),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(Icons.info_outline, size: 17, color: t.amber),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          'Gateways on the current firmware are single-link GATT '
+                          'peripherals, not mesh nodes. Use One Station Data. '
+                          'The mesh section stays empty until a gateway is '
+                          'flashed with a mesh build.',
+                          style: TextStyle(
+                            fontFamily: AppFonts.ui,
+                            fontSize: AppSize.fxs,
+                            height: 1.45,
+                            color: t.textMid,
+                          ),
                         ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
-              ),
+              ],
             ],
           ),
         ),
