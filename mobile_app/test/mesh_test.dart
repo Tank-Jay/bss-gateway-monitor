@@ -182,7 +182,7 @@ void main() {
       // Pod path: snprintf(msg, "Slot %u %s", slot, Fault_PodText(b)).
       expect(meshMainMessage('LOCK_FAIL', 2), 'Pod 2 lock failed to open');
       // Station path: the bare text.
-      expect(meshMainMessage('RS485_DEAD', 0), 'RS485/STM32 link dead');
+      expect(meshMainMessage('RS485_DEAD', 0), 'RS485 Master-Slave link dead');
       expect(meshMainMessage('OK', 0), isEmpty);
       expect(meshMainMessage(kStaCodeUnknown, 0), kUnknownFaultText);
       // A code from firmware newer than this app: shown, not swallowed.
@@ -207,7 +207,7 @@ void main() {
       final f = s.stationFaults;
       expect(f, hasLength(1), reason: 'bit 4 only');
       expect(f.single.code, 'STA-05');
-      expect(f.single.text, 'RS485/STM32 link dead');
+      expect(f.single.text, 'RS485 Master-Slave link dead');
       expect(f.single.sev, 2);
     });
 

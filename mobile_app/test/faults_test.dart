@@ -15,11 +15,11 @@ void main() {
   group('station bit decoding', () {
     test('every documented bit maps to its code and text', () {
       final expected = {
-        0: ['STA-01', 'SD card fault'],
+        0: ['STA-01', 'SD card Not Mounted'],
         1: ['STA-02', 'Time not synced'],
         2: ['STA-03', 'Cloud link down'],
         3: ['STA-04', 'WiFi disconnected'],
-        4: ['STA-05', 'RS485/STM32 link dead'],
+        4: ['STA-05', 'RS485 Master-Slave link dead'],
         5: ['STA-06', 'Abnormal reboot'],
         6: ['STA-07', 'Brownout reset'],
         7: ['STA-08', 'Audio module not ready'],
@@ -75,10 +75,10 @@ void main() {
   group('pod bit decoding', () {
     test('every bit maps to its code, text and severity', () {
       final expected = {
-        0: ['POD-01', 'BMS comm lost', 2],
+        0: ['POD-01', 'BMS is Not Connected', 2],
         1: ['POD-02', 'lock failed to open', 2],
-        2: ['POD-03', 'lock stuck', 1],
-        3: ['POD-04', 'STM32 no-echo', 2],
+        2: ['POD-03', 'lock is still Open', 1],
+        3: ['POD-04', 'Master no-echo', 2],
         4: ['POD-05', 'cell over-voltage', 1],
         5: ['POD-06', 'cell under-voltage', 1],
         6: ['POD-07', 'over-temperature', 2],
@@ -106,13 +106,13 @@ void main() {
       final f = decodePod(1 << 1, 2).single;
       expect(f.withPod, 'Pod 2 lock failed to open');
       // And a station fault carries no prefix.
-      expect(decodeStation(1 << 4).single.withPod, 'RS485/STM32 link dead');
+      expect(decodeStation(1 << 4).single.withPod, 'RS485 Master-Slave link dead');
     });
 
     test('sentence capitalises without mutating the wire text', () {
       final f = decodePod(1 << 2, 1).single;
-      expect(f.text, 'lock stuck');
-      expect(f.sentence, 'Lock stuck');
+      expect(f.text, 'lock is still Open');
+      expect(f.sentence, 'Lock is still Open');
     });
 
     test('bit index round-trips from the code', () {
@@ -225,7 +225,7 @@ void main() {
     final sample = '''
     {"sid":"IDR001","sta":16,
      "pods":[{"p":1,"on":1,"f":0},{"p":2,"on":0,"f":1}],
-     "main":{"code":"STA-05","slot":0,"sev":2,"msg":"RS485/STM32 link dead"}}
+     "main":{"code":"STA-05","slot":0,"sev":2,"msg":"RS485 Master-Slave link dead"}}
     ''';
 
     test('parses the spec example', () {
@@ -304,7 +304,7 @@ void main() {
         receivedAt: DateTime(2026)));
       store.upsert(StationFaults(
         sid: 'C', sta: 0, pods: const [],
-        main: const MainFault(code: 'STA-05', slot: 0, sev: 2, msg: 'RS485/STM32 link dead'),
+        main: const MainFault(code: 'STA-05', slot: 0, sev: 2, msg: 'RS485 Master-Slave link dead'),
         receivedAt: DateTime(2026)));
       expect(store.worstMain!.code, 'STA-05');
     });
@@ -361,7 +361,7 @@ void main() {
     });
 
     test('the pod number is still carried by withPod beside the chip', () {
-      expect(decodePod(0x01, 2).single.withPod, 'Pod 2 BMS comm lost');
+      expect(decodePod(0x01, 2).single.withPod, 'Pod 2 BMS is Not Connected');
     });
   });
 }

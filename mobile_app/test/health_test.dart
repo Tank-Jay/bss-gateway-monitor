@@ -191,7 +191,7 @@ void main() {
       expect(h.sdMounted, '');
 
       expect(h.pods, 6);
-      expect(h.podsOnline, 63);
+      expect(h.podsOnline, [1, 2, 3, 4, 5, 6]);
       expect(h.hasMaster, isTrue);
       expect(h.onlinePods, [1, 2, 3, 4, 5, 6]);
       expect(h.offlinePods, isEmpty);
@@ -326,7 +326,7 @@ void main() {
       }, _t0)!;
       expect(h.bitmapHex, '0x00000010');
       expect(h.activeFaults, ['RS485 link']);
-      expect(h.podsOnline, 63);
+      expect(h.podsOnline, [1, 2, 3, 4, 5, 6]);
       expect(h.onlinePods, [1, 2, 3, 4, 5, 6]);
     });
     test('a grouped frame with no station_id is still rejected', () {
@@ -336,4 +336,58 @@ void main() {
     });
   });
 
+  // What Mqtt_handler.cpp and BLE_handler.cpp send today.
+  group('current firmware format', () {
+    test('pods_online is one 0/1 per pod, index 0 is pod 1', () {
+      final h = StationHealth.fromJson(<String, dynamic>{
+        'station_id': 'BLR001',
+        'Pod_Status': {
+          'slaves': 5,
+          'pods_online': [1, 1, 1, 0, 1, 1],
+          'pods_offline': [0, 0, 0, 1, 0, 0],
+        },
+      }, _t0)!;
+      expect(h.onlinePods, [1, 2, 3, 5, 6]);
+      expect(h.offlinePods, [4]);
+    });
+
+    test('named *_fitted keys replace sensor_flags', () {
+      final h = StationHealth.fromJson(<String, dynamic>{
+        'station_id': 'BLR001',
+        'sensor': {'dht11_fitted': 1, 'water_fitted': 0, 'smoke_fitted': 1},
+      }, _t0)!;
+      expect(h.sensorBlockPresent, isTrue);
+      expect(h.hasClimate, isTrue);
+      expect(h.hasWaterProbe, isFalse);
+      expect(h.hasSmokeProbe, isTrue);
+    });
+
+    test('lock rows decode by the column names in fmt', () {
+      PodLockSet parse(List<String> fmt, List<List<int>> rows) =>
+          PodLockSet.fromJson(<String, dynamic>{
+            'station_id': 'BLR001',
+            'total_pods': rows.length,
+            'fmt': fmt,
+            'locks': rows,
+          }, _t0)!;
+
+      final l = parse(['pod', 'lock', 'online', 'swap', 'swap_to'], [
+        [1, 0, 1, 0, 0],
+        [2, 1, 1, 1, 120],
+        [3, 1, 0, 0, 0],
+      ]);
+      expect(l.openPods, [2, 3]);
+      expect(l.unexplainedOpenPods, [3]);
+      expect(l[2]!.swapTimeout, 120);
+      expect(l[3]!.online, isFalse);
+
+      // Same facts, other column order.
+      final r = parse(['swap', 'online', 'lock', 'pod'], [
+        [0, 1, 0, 1],
+        [1, 1, 1, 2],
+      ]);
+      expect(r.openPods, [2]);
+      expect(r.unexplainedOpenPods, isEmpty);
+    });
+  });
 }
