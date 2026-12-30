@@ -4208,9 +4208,9 @@ class SettingsTab extends StatelessWidget {
   }
 
   Future<void> _promptDevPassword(BuildContext context) async {
-    // Same secret as the Jaytank login, stored hashed for the same reason:
-    // a literal here would put it straight back into `strings` on the APK.
-    const correctHash = '0c12fe5cccf09bad9a3cad2a6a3fc2f33e720a7cd29f1f8ed116ca6719145c47';
+    // Its own password, separate from the login. Stored hashed because
+    // a literal here would be readable with `strings` on the APK.
+    const correctHash = '6fa745ee8f11152e130b8c174155b19e7f8248494bb57dbb1a08fe6ee5a18f8b';
     final ctrl = TextEditingController();
     String? err;
     final ok = await showDialog<bool>(
