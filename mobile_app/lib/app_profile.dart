@@ -2,7 +2,7 @@
 //  app_profile.dart - which app this build is
 //
 //  Two apps ship from this code:
-//    Administrator    mobile_app/        every section
+//    Administrator    mobile_app/        all sections in use
 //    User Service     user_service_app/  for station managers, three sections
 //
 //  user_service_app is only a name, an Android id and a main() that picks
@@ -23,6 +23,9 @@ class AppProfile {
   /// Name, initials and role on the Profile card.
   final String userName, userInitials, role;
 
+  /// Mesh Station Data is off in every app for now. The page is kept in
+  /// main.dart and mesh.dart: set showMesh to true to bring it back. Git tag
+  /// backup-mesh-station-data is the last version that showed it.
   final bool showMesh, showTest;
 
   /// False opens the app straight on the sections, with no sign out.
@@ -53,7 +56,7 @@ class AppProfile {
     userName: 'Jaytank',
     userInitials: 'JT',
     role: 'Administrator',
-    showMesh: true,
+    showMesh: false,
     showTest: true,
     requireLogin: true,
     apkPrefix: 'bss-gateway-monitor-',

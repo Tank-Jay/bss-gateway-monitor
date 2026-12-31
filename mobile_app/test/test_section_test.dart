@@ -51,6 +51,24 @@ void main() {
     expect(ble.soak.running, isFalse);
   });
 
+  testWidgets('the Administrator sections, without Mesh Station Data',
+      (tester) async {
+    // Tall enough that the list builds every card.
+    tester.view.physicalSize = const Size(1200, 6000);
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(const MaterialApp(home: SectionScreen()));
+    for (final s in [
+      'One Station Data',
+      'One Station Server',
+      'Station Test',
+      'Update Firmware',
+    ]) {
+      expect(find.text(s), findsOneWidget);
+    }
+    expect(find.textContaining(RegExp('mesh', caseSensitive: false)),
+        findsNothing);
+  });
+
   testWidgets('the Administrator app still opens on the login',
       (tester) async {
     await tester.pumpWidget(const BssApp());
