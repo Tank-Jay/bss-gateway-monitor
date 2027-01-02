@@ -23,7 +23,7 @@ void main() {
     await openTest(tester);
     expect(find.byType(TestScreen), findsOneWidget);
     expect(find.text('CONNECT'), findsOneWidget);
-    expect(find.text('LINK QUALITY'), findsOneWidget);
+    expect(find.text('HEALTH AND MASTER CHECK'), findsOneWidget);
 
     await tester.pageBack();
     await tester.pumpAndSettle();

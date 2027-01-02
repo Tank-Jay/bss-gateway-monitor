@@ -23,6 +23,7 @@ import 'mesh.dart';
 import 'health.dart';
 import 'theme.dart';
 import 'sections.dart';
+import 'site_test.dart';
 import 'testkit.dart';
 import 'update_banner.dart';
 
@@ -904,6 +905,7 @@ class BleService extends ChangeNotifier {
   final LinkMonitor    link     = LinkMonitor();
   final SelfTestRunner selfTest = SelfTestRunner();
   final SoakSession    soak     = SoakSession();
+  final SiteTest       site     = SiteTest();
 
   String get stationId => (stationInfo?['station_id'] ?? '').toString();
 
@@ -1365,6 +1367,7 @@ class BleService extends ChangeNotifier {
                 return;
               }
               health = h;
+              site.onHealth(h);
               readCount++;
               link.mark(LinkChannel.health);
               log(LogType.rx,
@@ -1535,8 +1538,32 @@ class BleService extends ChangeNotifier {
       // The saved bay count and pack size are keyed by station id, which we
       // only learn here, so this is the first moment they can be loaded.
       await StationLayout.loadFor(stationId);
+      if (stationId.isNotEmpty &&
+          await site.onStation(stationId,
+              '${stationInfo?['version'] ?? '?'} (${stationInfo?['fw_date'] ?? '?'})')) {
+        // Another station: its report must not inherit these results.
+        if (!selfTest.running) selfTest.reset();
+        if (!soak.running) soak.reset();
+      }
       notifyListeners();
     } catch (e) { log(LogType.err, 'Station read: $e'); }
+  }
+
+  /// Asks for a health frame now. The gateway pushes one only when a fault
+  /// changes, so anything watching live values has to read. The answer
+  /// arrives through the same listener as a pushed frame.
+  bool _readingHealth = false;
+  Future<void> readHealth() async {
+    final c = charHealth;
+    if (c == null || _readingHealth || otaBusy) return;
+    _readingHealth = true;
+    try {
+      await c.read();
+    } catch (e) {
+      log(LogType.err, 'Health read: $e');
+    } finally {
+      _readingHealth = false;
+    }
   }
 
   /// Pod count reported by the gateway, or 0 before the first summary.

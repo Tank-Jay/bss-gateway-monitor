@@ -144,9 +144,9 @@ class SectionScreen extends StatelessWidget {
                   icon: Icons.fact_check_outlined,
                   title: 'Station Test',
                   subtitle: 'Test one station over BLE',
-                  body: 'Connect to one station and check it: link quality, '
-                      'self-test, long soak test, config audit and raw '
-                      'commands.',
+                  body: 'Connect to one station and check it: health, Master, '
+                      'sensors, self-test, soak test and site checklist. Then '
+                      'share the result as a PDF report.',
                   badge: 'READY',
                   badgeColor: t.green,
                   primary: false,

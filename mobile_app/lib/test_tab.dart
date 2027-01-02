@@ -4,26 +4,35 @@
 //  TestScreen is the section opened from the front door (sections.dart). It
 //  owns its BLE link; TestTab is the content below its header.
 //
-//  Five panels, in the order an engineer works through them:
+//  The panels, in the order an engineer works through them:
 //
-//    LINK      live proof the streams are actually streaming
+//    HEALTH    the station itself, then the Master behind it
+//    SENSORS   live, while each one is triggered by hand
 //    SELF-TEST the scripted run and its verdict
+//    LINK      live proof the streams are actually streaming
 //    SOAK      the long unattended watch
+//    CONFIG    settings against the saved profile
 //    CHECKLIST the things the app cannot see
-//    REPORT    the artefact that leaves site with you
+//    REPORT    the PDF that leaves site with you
+//    RAW       any command, for debugging
 //
-//  The engine is in testkit.dart. This file is only presentation plus the
+//  The engines are in testkit.dart and site_test.dart. This file is only presentation plus the
 //  confirm dialogs that stand in front of anything that moves a door.
 // ══════════════════════════════════════════════════════════════
 
 import 'dart:convert';
+import 'dart:io';
 
 // ConnectionState is hidden: Flutter's is the FutureBuilder snapshot enum,
 // and the one this screen means is the BLE link state from main.dart.
 import 'package:flutter/material.dart' hide ConnectionState;
+import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'main.dart';
+import 'site_test.dart';
+import 'test_report.dart';
 import 'testkit.dart';
 import 'theme.dart';
 
@@ -94,6 +103,7 @@ class _TestScreenState extends State<TestScreen> {
     _ble.soak.removeListener(_refresh);
     if (_ble.selfTest.running) _ble.selfTest.cancel();
     if (_ble.soak.running) _ble.soak.stop();
+    _ble.site.stopSensors();
     _ble.disconnect();
     super.dispose();
   }
@@ -216,6 +226,11 @@ class _TestTabState extends State<TestTab> {
   GoldenConfig _golden = const GoldenConfig({});
   String _goldenFor = '';
 
+  static const _kEngineer = 'test_engineer';
+  final _engineerCtrl = TextEditingController();
+  final _notesCtrl = TextEditingController();
+  bool _sharing = false;
+
   BleService get ble => widget.ble;
 
   @override
@@ -225,6 +240,10 @@ class _TestTabState extends State<TestTab> {
     ble.selfTest.addListener(_refresh);
     ble.soak.addListener(_refresh);
     ble.link.addListener(_refresh);
+    ble.site.addListener(_refresh);
+    SharedPreferences.getInstance().then((p) {
+      if (mounted) _engineerCtrl.text = p.getString(_kEngineer) ?? '';
+    });
   }
 
   @override
@@ -233,12 +252,17 @@ class _TestTabState extends State<TestTab> {
     ble.selfTest.removeListener(_refresh);
     ble.soak.removeListener(_refresh);
     ble.link.removeListener(_refresh);
+    ble.site.removeListener(_refresh);
     _rawCtrl.dispose();
+    _engineerCtrl.dispose();
+    _notesCtrl.dispose();
     super.dispose();
   }
 
   void _refresh() {
     if (!mounted) return;
+    // Notes come back with the saved checklist, or go with a new station.
+    if (_notesCtrl.text != ble.site.notes) _notesCtrl.text = ble.site.notes;
     final sid = (ble.stationInfo?['station_id'] ?? '').toString();
     if (sid.isNotEmpty && sid != _goldenFor) {
       _goldenFor = sid;
@@ -256,10 +280,14 @@ class _TestTabState extends State<TestTab> {
       padding: const EdgeInsets.fromLTRB(14, 14, 14, 28),
       children: [
         if (!connected) _notConnectedCard(),
-        _linkCard(),
+        _healthCard(connected),
+        _sensorCard(connected),
         _selfTestCard(connected),
+        _linkCard(),
         _soakCard(connected),
         _configAuditCard(connected),
+        _checklistCard(),
+        _reportCard(),
         _rawCommandCard(connected),
       ],
     );
@@ -372,6 +400,264 @@ class _TestTabState extends State<TestTab> {
           style: TextStyle(fontSize: 12, color: Palette.textDim),
         ),
       );
+
+  Widget _hint(String t) => Text(t,
+      style: TextStyle(fontSize: 10.5, height: 1.4, color: Palette.textDim));
+
+  Widget _subhead(String t) => Padding(
+        padding: const EdgeInsets.only(top: 10, bottom: 2),
+        child: Text(t,
+            style: TextStyle(
+                fontSize: 10,
+                fontWeight: FontWeight.w800,
+                color: Palette.textDim)),
+      );
+
+  // ── health and Master ──────────────────────────────────────
+
+  Widget _healthCard(bool connected) {
+    final s = ble.site;
+    return _panel(
+      title: 'HEALTH AND MASTER CHECK',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          ElevatedButton.icon(
+            onPressed: !connected || s.running
+                ? null
+                : () => s.runChecks(
+                      refresh: () async {
+                        await ble.readStationInfo();
+                        await ble.readHealth();
+                      },
+                      info: () => ble.stationInfo,
+                      health: () => ble.health,
+                      fitted: () => ble.fittedPods,
+                      connected: () =>
+                          ble.state == ConnectionState.connected,
+                    ),
+            icon: Icon(s.running ? Icons.hourglass_top : Icons.play_arrow,
+                size: 18),
+            label: Text(
+                s.running ? 'CHECKING... ${s.secondsLeft} s' : 'RUN CHECK',
+                style:
+                    const TextStyle(fontSize: 12, fontWeight: FontWeight.w800)),
+          ),
+          if (s.station.isNotEmpty) ...[
+            _subhead('STATION'),
+            for (final r in s.station) _resultRow(r),
+          ],
+          if (s.master.isNotEmpty) ...[
+            _subhead('MASTER'),
+            for (final r in s.master) _resultRow(r),
+          ],
+          const SizedBox(height: 8),
+          _hint('Takes up to 45 s, because the Master data has to change once '
+              'to prove it is live.'),
+        ],
+      ),
+    );
+  }
+
+  // ── cabinet sensors ────────────────────────────────────────
+
+  Widget _sensorCard(bool connected) {
+    final s = ble.site;
+    final on = s.sensors.active;
+    return _panel(
+      title: 'SENSOR TEST',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          on
+              ? OutlinedButton(
+                  onPressed: s.stopSensors,
+                  child: const Text('FINISH', style: TextStyle(fontSize: 12)))
+              : ElevatedButton.icon(
+                  onPressed: connected
+                      ? () => s.startSensors(ble.health, ble.readHealth)
+                      : null,
+                  icon: const Icon(Icons.sensors, size: 18),
+                  label: const Text('START SENSOR TEST',
+                      style: TextStyle(
+                          fontSize: 12, fontWeight: FontWeight.w800)),
+                ),
+          if (s.sensors.latest != null) ...[
+            const SizedBox(height: 8),
+            for (final r in s.sensors.results()) _resultRow(r),
+          ],
+          const SizedBox(height: 8),
+          _hint('Press start, then test each sensor:\n'
+              '- Temperature: breathe on it\n'
+              '- Water: wet the probe, then dry it\n'
+              '- Smoke: use test spray, then let it clear\n'
+              'A change can take about 15 s to show here. These are real '
+              'alarms, so the server will see them too.'),
+        ],
+      ),
+    );
+  }
+
+  // ── site checklist ─────────────────────────────────────────
+
+  Widget _checklistCard() {
+    final s = ble.site;
+    final ready = s.stationId.isNotEmpty;
+    Widget choice(String item, bool ok, String label) {
+      final sel = s.ticks[item] == ok;
+      final c = ok ? Palette.success : Palette.danger;
+      return Padding(
+        padding: const EdgeInsets.only(left: 6),
+        child: OutlinedButton(
+          onPressed: ready ? () => s.tick(item, ok) : null,
+          style: OutlinedButton.styleFrom(
+            minimumSize: const Size(0, 36),
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            backgroundColor: sel ? c.withValues(alpha: 0.2) : null,
+            foregroundColor: sel ? c : Palette.textDim,
+            side: BorderSide(color: sel ? c : Palette.border),
+          ),
+          child: Text(label,
+              style:
+                  const TextStyle(fontSize: 10, fontWeight: FontWeight.w800)),
+        ),
+      );
+    }
+
+    return _panel(
+      title: 'SITE CHECKLIST  ${s.ticks.length}/${kChecklist.length}',
+      action: s.ticks.isEmpty && s.notes.isEmpty
+          ? null
+          : TextButton(
+              onPressed: s.clearChecklist,
+              child: const Text('CLEAR', style: TextStyle(fontSize: 10))),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (final e in kChecklist.entries)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 3),
+              child: Row(children: [
+                Expanded(
+                    child: Text(e.value,
+                        style: TextStyle(fontSize: 12, color: Palette.text))),
+                choice(e.key, true, 'OK'),
+                choice(e.key, false, 'PROBLEM'),
+              ]),
+            ),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _notesCtrl,
+            enabled: ready,
+            minLines: 2,
+            maxLines: 5,
+            maxLength: 1000,
+            onChanged: s.setNotes,
+            style: TextStyle(fontSize: 12, color: Palette.text),
+            decoration: const InputDecoration(
+                labelText: 'Notes for the report',
+                isDense: true,
+                border: OutlineInputBorder()),
+          ),
+          _hint(ready
+              ? 'Saved on this phone for 24 hours.'
+              : 'Connect to a station first.'),
+        ],
+      ),
+    );
+  }
+
+  // ── report ─────────────────────────────────────────────────
+
+  Widget _reportCard() {
+    final s = ble.site;
+    final ready = s.stationId.isNotEmpty;
+    final missing = s.missing(ble.selfTest);
+    final v = SiteTest.verdict(_sections(), missing);
+    final c = switch (v) {
+      Verdict.pass => Palette.success,
+      Verdict.fail => Palette.danger,
+      Verdict.incomplete => Palette.warn,
+    };
+    return _panel(
+      title: 'TEST REPORT',
+      action: ready
+          ? Text(v.label,
+              style: TextStyle(
+                  fontSize: 12, fontWeight: FontWeight.w900, color: c))
+          : null,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (ready && missing.isNotEmpty) ...[
+            for (final m in missing)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 3),
+                child: Text('- $m',
+                    style: TextStyle(fontSize: 11.5, color: Palette.warn)),
+              ),
+            const SizedBox(height: 8),
+          ],
+          TextField(
+            controller: _engineerCtrl,
+            onChanged: (t) => SharedPreferences.getInstance()
+                .then((p) => p.setString(_kEngineer, t.trim())),
+            style: TextStyle(fontSize: 12, color: Palette.text),
+            decoration: const InputDecoration(
+                labelText: 'Engineer name',
+                isDense: true,
+                border: OutlineInputBorder()),
+          ),
+          const SizedBox(height: 10),
+          ElevatedButton.icon(
+            onPressed: ready && !_sharing ? _shareReport : null,
+            icon: const Icon(Icons.picture_as_pdf_outlined, size: 18),
+            label: Text(_sharing ? 'MAKING PDF...' : 'SHARE PDF REPORT',
+                style:
+                    const TextStyle(fontSize: 12, fontWeight: FontWeight.w800)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  List<ReportSection> _sections() => ble.site.sections(
+      ble.selfTest, ble.soak, ble.link, _golden.audit(ble.params));
+
+  Future<void> _shareReport() async {
+    final messenger = ScaffoldMessenger.of(context);
+    void say(String m) => messenger.showSnackBar(SnackBar(content: Text(m)));
+    if (_engineerCtrl.text.trim().isEmpty) {
+      say('Enter the engineer name first.');
+      return;
+    }
+    setState(() => _sharing = true);
+    try {
+      final s = ble.site;
+      final sections = _sections(), missing = s.missing(ble.selfTest);
+      final report = TestReport(
+        stationId: s.stationId,
+        firmware: s.firmware,
+        masterVersion: s.masterVersion,
+        engineer: _engineerCtrl.text.trim(),
+        notes: s.notes,
+        appVersion: UpdateChecker.currentVersion,
+        at: DateTime.now(),
+        verdict: SiteTest.verdict(sections, missing),
+        missing: missing,
+        sections: sections,
+      );
+      final dir = await getTemporaryDirectory();
+      final f = File('${dir.path}/${report.fileName}');
+      await f.writeAsBytes(await report.toPdf());
+      await Share.shareXFiles([XFile(f.path, mimeType: 'application/pdf')],
+          subject: 'Station test ${report.stationId}: ${report.verdict.label}');
+    } catch (e) {
+      say('Could not make the report: $e');
+    } finally {
+      if (mounted) setState(() => _sharing = false);
+    }
+  }
 
   // ── B: link quality ────────────────────────────────────────
 

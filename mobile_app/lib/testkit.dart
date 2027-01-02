@@ -556,6 +556,9 @@ class SelfTestRunner extends ChangeNotifier {
 
   bool get hasRun => finishedAt != null;
 
+  /// Stopped before the end, so the steps that did run prove nothing overall.
+  bool get cancelled => _cancel;
+
   int get passed => _count(CheckStatus.pass);
   int get failed => _count(CheckStatus.fail);
   int get warned => _count(CheckStatus.warn);
@@ -569,7 +572,7 @@ class SelfTestRunner extends ChangeNotifier {
 
   /// A station is signed off only when nothing failed. WARN is a judgement
   /// call for the engineer; FAIL is not.
-  bool get verdictPass => hasRun && failed == 0;
+  bool get verdictPass => hasRun && !cancelled && failed == 0;
 
   void cancel() {
     _cancel = true;
